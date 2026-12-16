@@ -6,9 +6,11 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from threading import Lock
 from time import monotonic, perf_counter
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import ee
+import httpx
 from anyio import create_task_group
 from anyio.lowlevel import RunVar
 from fastapi import HTTPException, Request, Response
@@ -17,11 +19,13 @@ from google.auth.exceptions import RefreshError
 from backend.app.api.workbench_io import run_remote
 from backend.app.core.errors import WorkflowError
 from backend.app.core.tile_timing import tile_stage, tile_timings
-from backend.app.services.earth_engine import current_project
+from backend.app.services.earth_engine import current_project, scoped_tile_headers
 
 _PNG = b"\x89PNG\r\n\x1a\n"
 _TTL = 120
 _MAX_BYTES = 16 * 1024 * 1024
+_gee_tiles = httpx.Client(timeout=httpx.Timeout(22, connect=5), limits=httpx.Limits(max_connections=8),
+                         follow_redirects=False)
 
 
 @dataclass
@@ -172,5 +176,26 @@ async def tile_response(request: Request, store, display, operation, *args, kind
 
 
 def fetch_png(fetcher, x, y, z):
+    headers = scoped_tile_headers()
+    if headers is None:
+        with tile_stage("gee_tile"):
+            return fetcher.fetch_tile(x, y, z)
+
+    url = fetcher.format_tile_url(x, y, z)
+    endpoint = urlsplit(url)
+    if endpoint.scheme != "https" or endpoint.netloc != "earthengine.googleapis.com":
+        raise WorkflowError("gee_tile_endpoint", "Earth Engine 返回了无效的瓦片地址。", 502)
     with tile_stage("gee_tile"):
-        return fetcher.fetch_tile(x, y, z)
+        try:
+            response = _gee_tiles.get(url, headers=headers)
+        except httpx.RequestError as exc:
+            raise WorkflowError("gee_tile_connection", "Earth Engine 瓦片连接暂不可用。", 503) from exc
+    if response.status_code == 200:
+        return response.content
+    status = response.status_code
+    code = {401: "gee_auth_required", 403: "gee_access_denied", 404: "gee_tile_not_found"}.get(status, "gee_tile_upstream")
+    if status >= 500:
+        status = 503
+    elif status not in {401, 403, 404, 429}:
+        status = 422
+    raise WorkflowError(code, "Earth Engine 瓦片请求未完成。", status)

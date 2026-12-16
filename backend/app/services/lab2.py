@@ -141,8 +141,6 @@ def _cached_tile_fetcher(product_json: str, window: int, _workspace: str | None)
 
 
 def tile_fetcher(product: AnnualEviProduct):
-    if scope_key():
-        initialize_gee()
     return _cached_tile_fetcher(product.model_dump_json(), int(monotonic() // 1200), scope_key())
 
 

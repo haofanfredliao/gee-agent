@@ -5,6 +5,7 @@ import {AssetPanel} from './AssetPanel';
 import {BrandMark} from './BrandMark';
 import {copy} from './copy';
 import {Icon, IconButton} from './Icon';
+import {LayerProgressPopover, preparation, type LayerProgress} from './LayerProgress';
 import {Figure, suggestChart, type PlotView} from './Charts';
 import {basemapKey, preferredBasemap, WorkspaceMap, type BaseMap, type MapMode} from './Map';
 import {drawingCounts, drawingId, drawingKey, geometryBounds, readDrawings, shapeNames} from './drawings';
@@ -69,11 +70,14 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   const [selected, setSelected] = useState<AssetDetail | null>(null);
   const [reading, setReading] = useState(false);
   const [layers, setLayers] = useState<MapLayer[]>([]);
+  const latestLayers = useRef(layers);
+  latestLayers.current = layers;
+  const [loadingLayers, setLoadingLayers] = useState<Map<string, LayerProgress>>(() => new Map());
   const [activeLayer, setActiveLayer] = useState('');
   const [mode, setMode] = useState<MapMode>('navigate');
   const [base, setBase] = useState<BaseMap>(preferredBasemap);
   const [basemapFallback, setBasemapFallback] = useState(false);
-  const actualBase = basemapFallback || base === 'light' && !info?.carto_basemap_url ? 'street' : base;
+  const actualBase = basemapFallback ? 'street' : base === 'light' && info && !info.carto_basemap_url ? 'esri' : base;
   const [assetWidth, setAssetWidth] = useState<number>();
   const [agentWidth, setAgentWidth] = useState<number>();
   const [layoutRevision, setLayoutRevision] = useState(0);
@@ -119,6 +123,17 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
     noticeTimer.current = setTimeout(() => setNotice(''), 4200);
   }
 
+  function reportLayer(id: string, progress: LayerProgress | null) {
+    setLoadingLayers(old => {
+      if (!progress && !old.has(id)) return old;
+      const newBatch = progress && !progress.finished && [...old.values()].every(entry => entry.finished);
+      const next = newBatch ? new Map<string, LayerProgress>() : new Map(old);
+      if (progress) next.set(id, progress);
+      else next.delete(id);
+      return next;
+    });
+  }
+
   useEffect(() => {
     try { localStorage.setItem(drawingsKey, JSON.stringify(drawings)); }
     catch { toast('无法在浏览器保存草图。请将所需图层保存为资产。'); }
@@ -130,7 +145,10 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   }, [id, draftKey, message, refs]);
 
   useEffect(() => {
-    api<WorkspaceInfo>(`${workspace}/workspace`).then(setInfo).catch(e => toast(getError(e)));
+    api<WorkspaceInfo>(`${workspace}/workspace`).then(setInfo).catch(e => {
+      setInfo({project: identity?.project ?? null, carto_basemap_url: null});
+      toast(getError(e));
+    });
     api<Asset[]>(`${workspace}/assets`).then(items => {
       if (lifetime.signal.aborted) return;
       const assetsById = new Map(items.map(asset => [asset.id, asset]));
@@ -147,10 +165,14 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
         await Promise.allSettled(ids.slice(start, start + 3).map(async assetId => {
           try {
             const asset = await api<AssetDetail>(`${assetUrl(assetId)}?map_only=true`, undefined, controller.signal);
+            if (addedLayers.current[assetId]) reportLayer(assetId, preparation(asset.title));
             const layer = await loadAssetLayer(asset, controller.signal);
             if (controller.signal.aborted || !(assetId in addedLayers.current)) return;
+            if (addedLayers.current[assetId] && !layer.tile) reportLayer(assetId, preparation(asset.title, 'complete'));
             setLayers(old => old.some(item => item.id === assetId) ? old : [...old, {...layer, visible: addedLayers.current[assetId]}]);
-          } catch (error) {if (!controller.signal.aborted) toast(getError(error));}
+          } catch (error) {
+            if (!controller.signal.aborted) {reportLayer(assetId, null); toast(getError(error));}
+          }
         }));
       }
     }
@@ -241,49 +263,77 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
     if (!results?.length || !current || busyRun(current.status) || publishedRuns.current.has(current.id)) return;
     const request = new AbortController();
     const run = current;
+    const layersToLoad = results;
+    const order = new Map(layersToLoad.map((layer, index) => [`result:${layer.url}`, index]));
+    const pending = new Set<string>();
+    const show = layersToLoad.find(layer => layer.focus || !layers.length && layer.replaces && layer.visible);
+    for (const layer of layersToLoad) {
+      if (layer.visible === false) continue;
+      const id = `result:${layer.url}`;
+      pending.add(id);
+      reportLayer(id, preparation(layer.title));
+    }
     async function load() {
-      const maps = await Promise.allSettled(results!.map(async (layer): Promise<MapLayer> => {
+      const loaded = await Promise.allSettled(layersToLoad.map(async layer => {
         const id = `result:${layer.url}`;
-        if (layer.kind === 'points') {
-          const geojson = await api<GeoJSON.FeatureCollection>(layer.url, undefined, request.signal);
-          const asset = run.sample_run_id ? await api<Asset>(`${workspace}/assets`, {
-            ref: 'run_points', run_id: run.sample_run_id, save: false,
-          }, request.signal).catch(() => undefined) : undefined;
-          return {id, title: layer.title, visible: true, geojson, asset};
+        const visible = layer.visible !== false;
+        try {
+          let entry: MapLayer;
+          if (layer.kind === 'points') {
+            const geojson = await api<GeoJSON.FeatureCollection>(layer.url, undefined, request.signal);
+            entry = {id, title: layer.title, visible, geojson};
+            if (run.sample_run_id) {
+              void api<Asset>(`${workspace}/assets`, {ref: 'run_points', run_id: run.sample_run_id, save: false},
+                request.signal).then(asset => setLayers(old => old.map(item => item.id === id ? {...item, asset} : item)))
+                .catch(() => undefined);
+            }
+          } else {
+            const data = await api<LayerTile>(layer.url, undefined, request.signal);
+            entry = {id, title: layer.title, visible, tile: url(data.tile_url), styleUrl: data.style_url,
+              display: data.display, bounds: layer.bounds, legend: layer.legend, metadata: layer.metadata};
+            const ref: NewAsset = layer.url.includes('/rasters/')
+              ? {ref: 'run_raster', run_id: run.id, output_id: layer.url.split('/').at(-1), save: false}
+              : {ref: 'legacy_evi', output_id: run.product_id ?? undefined, save: false};
+            void api<Asset>(`${workspace}/assets`, ref, request.signal)
+              .then(asset => setLayers(old => old.map(item => item.id === id ? {...item, asset} : item))).catch(() => undefined);
+          }
+          if (request.signal.aborted) return;
+          pending.delete(id);
+          const replaced = layer.replaces ? `result:${layer.replaces}` : '';
+          const hidden = latestLayers.current.some(item => item.id === replaced && !item.visible);
+          if (hidden) reportLayer(id, null);
+          setLayers(old => {
+            const existing = old.find(item => item.id === replaced);
+            if (existing) return old.map(item => item === existing ? {...entry, visible: item.visible} : item);
+            const next = old.filter(item => item.id !== id);
+            const insert = next.findIndex(item => (order.get(item.id) ?? -1) > order.get(id)!);
+            next.splice(insert < 0 ? next.length : insert, 0, entry);
+            return next;
+          });
+          if (visible && !hidden && !entry.tile) reportLayer(id, preparation(layer.title, 'complete'));
+          if (layer === show) {
+            setActiveLayer(id);
+            setSelectedFeature('');
+            setAssetSection('layers');
+            focusBounds(layer.bounds);
+          } else setActiveLayer(previous => previous === replaced || !previous ? id : previous);
+        } catch (error) {
+          if (!request.signal.aborted) {
+            pending.delete(id);
+            if (visible) reportLayer(id, preparation(layer.title, 'failed'));
+          }
+          throw error;
         }
-        const data = await api<LayerTile>(layer.url, undefined, request.signal);
-        const ref: NewAsset = layer.url.includes('/rasters/')
-          ? {ref: 'run_raster', run_id: run.id, output_id: layer.url.split('/').at(-1), save: false}
-          : {ref: 'legacy_evi', output_id: run.product_id ?? undefined, save: false};
-        const asset = await api<Asset>(`${workspace}/assets`, ref, request.signal).catch(() => undefined);
-        return {id, title: layer.title, visible: layer.visible ?? true, tile: url(data.tile_url), styleUrl: data.style_url,
-                display: data.display, bounds: layer.bounds, legend: layer.legend, metadata: layer.metadata, asset};
       }));
       if (request.signal.aborted) return;
-      const loaded = maps.flatMap(item => item.status === 'fulfilled' ? [item.value] : []);
-      if (loaded.length !== results!.length) setMapNotice('部分图层未加载。可以从运行详情重新打开。');
-      if (!loaded.length) return;
-      publishedRuns.current.add(run.id);
-      const replacements = new Map<string, MapLayer | undefined>(results!.flatMap(layer => layer.replaces
-        ? [[`result:${layer.replaces}`, loaded.find(item => item.id === `result:${layer.url}`)] as const] : []));
-      setLayers(old => {
-        const adjusted = old.map(layer => {
-          const revision = replacements.get(layer.id);
-          return revision ? {...revision, visible: layer.visible} : layer;
-        });
-        return [...adjusted, ...loaded.filter(item => !adjusted.some(layer => layer.id === item.id))];
-      });
-      const requested = results!.find(layer => (layer.focus || !layers.length && layer.replaces && layer.visible) &&
-        loaded.some(item => item.id === `result:${layer.url}`));
-      if (requested) {
-        setActiveLayer(`result:${requested.url}`);
-        setSelectedFeature('');
-        setAssetSection('layers');
-        focusBounds(requested.bounds);
-      } else setActiveLayer(previous => replacements.get(previous)?.id || previous || loaded.at(-1)?.id || '');
+      if (loaded.some(result => result.status === 'fulfilled')) publishedRuns.current.add(run.id);
+      if (loaded.some(result => result.status === 'rejected')) setMapNotice('部分图层未加载。可以从运行详情重新打开。');
     }
     void load();
-    return () => request.abort();
+    return () => {
+      request.abort();
+      for (const id of pending) reportLayer(id, null);
+    };
   }, [current?.id, current?.status]);
 
   async function saveAsset(data: NewAsset) {
@@ -409,13 +459,17 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   }
 
   function addLayer(asset: AssetDetail) {
+    reportLayer(asset.id, preparation(asset.title));
     void loadAssetLayer(asset).then(layer => {
       saveLayerPreference(layer.id, true);
       setLayers(old => [...old.filter(item => item.id !== layer.id), layer]);
       setActiveLayer(layer.id);
       setMapNotice('');
       locate(asset);
-    }).catch(e => toast(getError(e)));
+      if (!layer.tile || layers.some(item => item.id === layer.id && item.visible && item.tile === layer.tile)) {
+        reportLayer(layer.id, preparation(layer.title, 'complete'));
+      }
+    }).catch(e => {reportLayer(asset.id, preparation(asset.title, 'failed')); toast(getError(e));});
   }
 
   function addDrawing() {
@@ -682,7 +736,7 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
         layoutRevision={layoutRevision} activeLayer={activeLayer}
         onFeature={selectMapFeature} onPick={pickGeometry} onEdit={editDrawingGeometry} onExit={() => mapMode('navigate')}
         onClick={mapInspect} onDraw={draw} onViewport={bounds => {viewport.current = bounds;}} onTileError={setMapNotice}
-        onAnalysisNotice={setAnalysisNotice} onTileAuthError={identity?.onAuthError}
+        onAnalysisNotice={setAnalysisNotice} onTileAuthError={identity?.onAuthError} onLayerProgress={reportLayer}
         onBasemapFallback={() => {setBasemapFallback(true); setMapNotice('所选底图暂不可用，已切换到 OSM 街道。');}} />
       {assetOpen && <AssetPanel request={api} assets={assets} layers={layers} selectedLayer={activeLayer} selected={selected}
         projectPages={projectPages.current} styleProfiles={styleProfiles.current}
@@ -696,13 +750,20 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
         onRemoteAttach={id => void saveAsset({ref: 'gee', gee_id: id, save: false}).then(attach).catch(e => toast(getError(e)))}
         onAddLayer={addLayer} onFocus={locate} onTable={openTable}
         onAttach={attach} onEdit={editAsset} onLayer={setActiveLayer}
-        onLayerStyle={(id, response) => setLayers(old => old.map(item => item.id === id
-          ? {...item, tile: url(response.tile_url), display: response.display} : item))}
+        onLayerPreparation={(layer, failed) => reportLayer(layer.id, preparation(layer.title, failed ? 'failed' : undefined))}
+        onLayerStyle={(id, response) => {
+          const tile = url(response.tile_url);
+          const original = layers.find(item => item.id === id);
+          if (!original) reportLayer(id, null);
+          else if (!original.visible || original.tile === tile) reportLayer(id, preparation(original.title, 'complete'));
+          setLayers(old => old.map(item => item.id === id ? {...item, tile, display: response.display} : item));
+        }}
         onToggleLayer={id => {
           if (id in addedLayers.current) saveLayerPreference(id, !addedLayers.current[id]);
           setLayers(old => old.map(item => item.id === id ? {...item, visible: !item.visible} : item));
         }}
         onRemoveLayer={id => {
+          reportLayer(id, null);
           if (id in addedLayers.current) saveLayerPreference(id);
           setLayers(old => old.filter(item => item.id !== id));
           if (activeLayer === id) setActiveLayer('');
@@ -714,6 +775,7 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
         {(Object.keys(shapeNames) as GeometryInput['type'][]).map(type =>
           <IconButton key={type} name={type} label={shapeNames[type]} aria-pressed={mode === type} onClick={() => mapMode(type)} />)}
       </div>
+      <LayerProgressPopover layers={loadingLayers} />
       <details className="basemap-switch surface">
         <summary><Icon name="layers" /> 底图</summary>
         <div className="basemap-options">

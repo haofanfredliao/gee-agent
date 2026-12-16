@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
 from unittest import IsolatedAsyncioTestCase, TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import ee
@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from backend.app.agents import workbench
 from backend.app.api.routes_auth import probe_project
+from backend.app.api.workbench_tiles import fetch_png
 from backend.app.main import create_app
 from backend.app.services.earth_engine import current_project, earth_scope, initialize_gee, submit_with_earth_context
 from backend.app.services.workbench_auth import EARTH, PROJECTS, SESSION_COOKIE, AccountStore, GoogleConfig
@@ -255,6 +256,27 @@ class HostedWorkbenchTest(TestCase):
                     second = submit_with_earth_context(executor, values)
                     self.assertEqual(second.result(), ("project-bravo", "token-b", "projects/project-bravo"))
                 self.assertEqual(first.result(), ("project-alpha", "token-a", "projects/project-alpha"))
+
+
+class ScopedTileTransportTest(TestCase):
+    def test_reuses_connection_with_only_the_current_workspace_credentials(self):
+        url = "https://earthengine.googleapis.com/v1/projects/p/maps/m/tiles/10/22/31"
+        fetcher = Mock()
+        fetcher.format_tile_url.return_value = url
+        with patch("backend.app.api.workbench_tiles._gee_tiles.get", return_value=httpx.Response(200, content=b"png")) as get:
+            for project, token in (("project-alpha", "first"), ("project-beta", "second")):
+                with earth_scope(project, project, lambda: token):
+                    self.assertEqual(fetch_png(fetcher, 22, 31, 10), b"png")
+                get.assert_called_with(url, headers={"Authorization": f"Bearer {token}", "X-Goog-User-Project": project})
+        fetcher.fetch_tile.assert_not_called()
+
+    def test_does_not_send_bearer_token_to_an_unexpected_hostname(self):
+        fetcher = Mock()
+        fetcher.format_tile_url.return_value = "https://earthengine.googleapis.com.other.test/version/tile"
+        with earth_scope("w", "project-alpha", lambda: "token"), patch("backend.app.api.workbench_tiles._gee_tiles.get") as get:
+            with self.assertRaisesRegex(Exception, "无效的瓦片地址"):
+                fetch_png(fetcher, 22, 31, 10)
+        get.assert_not_called()
 
 
 class SlowMapTest(IsolatedAsyncioTestCase):

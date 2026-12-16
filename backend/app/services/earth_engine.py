@@ -68,6 +68,14 @@ def scope_key() -> str | None:
     return access.workspace_id if access else None
 
 
+def scoped_tile_headers() -> dict[str, str] | None:
+    access = _access.get()
+    if access is None:
+        return None
+    with tile_stage("gee_auth"):
+        return {"Authorization": f"Bearer {access.token()}", "X-Goog-User-Project": access.project_id}
+
+
 def submit_with_earth_context(executor, function, *args):
     return executor.submit(copy_context().run, function, *args)
 

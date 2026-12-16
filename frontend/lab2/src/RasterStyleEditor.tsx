@@ -8,8 +8,9 @@ const styleLabels: Record<StyleMode, string> = {
 };
 const isSingleBand = (mode: StyleMode) => ['gray', 'terrain', 'sequential', 'heat'].includes(mode);
 
-export function RasterStyleEditor({layer, request, profiles, onApply, close}: {
+export function RasterStyleEditor({layer, request, profiles, onPrepare, onApply, close}: {
   layer: MapLayer; request: typeof api; profiles: Map<string, Snapshot<RasterStyleProfile>>;
+  onPrepare: (failed?: boolean) => void;
   onApply: (response: LayerTile) => void; close: () => void;
 }) {
   const endpoint = layer.styleUrl!;
@@ -64,11 +65,15 @@ export function RasterStyleEditor({layer, request, profiles, onApply, close}: {
     }
     setBusy(true);
     setError('');
+    onPrepare();
     try {
       onApply(await request<LayerTile>(endpoint, {mode,
         bands: mode === 'rgb' ? rgb : isSingleBand(mode) ? [band] : [],
         ...(range && rangeAllowed ? {minimum: low, maximum: high} : {})}));
-    } catch (error) {setError(error instanceof Error ? error.message : '无法应用显示样式。');}
+    } catch (error) {
+      onPrepare(true);
+      setError(error instanceof Error ? error.message : '无法应用显示样式。');
+    }
     finally {setBusy(false);}
   }
 

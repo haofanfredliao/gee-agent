@@ -47,6 +47,7 @@ interface Props {
   onEdit: (asset: Asset, patch: {title?: string; saved?: boolean}) => Promise<void>;
   onLayer: (id: string) => void;
   onLayerStyle: (id: string, response: LayerTile) => void;
+  onLayerPreparation: (layer: MapLayer, failed?: boolean) => void;
   onToggleLayer: (id: string) => void;
   onRemoveLayer: (id: string) => void;
   onWidth: (width: number) => void;
@@ -228,6 +229,7 @@ export function AssetPanel(props: Props) {
               <IconButton name="close" label={`移除图层 ${layer.title}`} onClick={() => props.onRemoveLayer(layer.id)} />
             </div>
             {layer.styleUrl && styleLayer === layer.id && <RasterStyleEditor layer={layer} request={request} profiles={props.styleProfiles}
+              onPrepare={failed => props.onLayerPreparation(layer, failed)}
               onApply={response => props.onLayerStyle(layer.id, response)} close={() => setStyleLayer('')} />}
             {layer.metadata?.dataset && props.selectedLayer === layer.id && <dl className="preview-info layer-metadata">
               <div><dt>数据集</dt><dd>{layer.metadata.dataset}</dd></div>

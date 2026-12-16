@@ -13,7 +13,6 @@ from backend.app.core.tile_timing import tile_stage
 from backend.app.models.workbench import RasterOutputRef, RunSummary, WorkbenchRequest, WorkbenchRun
 from backend.app.services import lab2, layer_styles
 from backend.app.services.analysis_engine import tile_fetcher
-from backend.app.services.earth_engine import initialize_gee, scope_key
 from backend.app.services.workbench_store import WorkbenchStore, summarize
 
 router = APIRouter(prefix="/api/workbench", tags=["workbench"])
@@ -112,8 +111,6 @@ def _raster_tile(run_id, artifact_id, z, x, y, display, store):
         with tile_stage("map_ref"):
             fetcher = (layer_styles.tile_fetcher(store, f"/api/workbench/runs/{run_id}/rasters/{artifact_id}", display)
                        if display else tile_fetcher(store, run_id, artifact_id))
-        if scope_key():
-            initialize_gee()
         return fetch_png(fetcher, x, y, z)
     except WorkflowError as exc:
         raise HTTPException(exc.status, detail={"code": exc.code, "message": str(exc)}) from exc

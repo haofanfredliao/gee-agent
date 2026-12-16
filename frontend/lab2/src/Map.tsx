@@ -1,6 +1,7 @@
 import {useEffect, useRef} from 'react';
 import L from 'leaflet';
 import {AnalysisTiles} from './AnalysisTiles';
+import {trackTiles, type LayerProgress} from './LayerProgress';
 import {ApiError, type AnalysisSource, type Bbox, type DrawingLayer, type GeometryInput, type MapLayer, type Position} from './api';
 import type {VectorStyle} from './VectorBasemap';
 import {drawingColor} from './drawings';
@@ -20,9 +21,9 @@ export const basemapKey = 'gee-workbench-basemap';
 export function preferredBasemap(): BaseMap {
   try {
     const saved = localStorage.getItem(basemapKey);
-    if (saved === 'street' || saved === 'satellite' || saved === 'light' || saved === 'liberty' || saved === 'dark') return saved;
+    if (saved === 'street' || saved === 'satellite' || saved === 'light' || saved === 'liberty' || saved === 'dark' || saved === 'esri') return saved;
   } catch { /* Browser storage can be unavailable. */ }
-  return 'esri';
+  return 'light';
 }
 
 interface Props {
@@ -46,6 +47,7 @@ interface Props {
   onViewport: (bounds: Bbox) => void;
   onTileError: (message: string) => void;
   onAnalysisNotice: (message: string) => void;
+  onLayerProgress: (id: string, progress: LayerProgress | null) => void;
   onTileAuthError?: (error: ApiError) => void;
   onBasemapFallback: () => void;
 }
@@ -320,10 +322,10 @@ export function WorkspaceMap(props: Props) {
       : basemaps[choice];
     if (!base) return;
     const tile = L.tileLayer(base.url, {attribution: base.credit, maxZoom: 18, maxNativeZoom: props.base === 'esri' ? 16 : 18});
-    const isEsri = props.base === 'esri';
+    const fallbackOnFailure = choice === 'esri' || choice === 'light';
     let loaded = 0;
     let failed = 0;
-    const deadline = isEsri ? window.setTimeout(() => {
+    const deadline = fallbackOnFailure ? window.setTimeout(() => {
       if (!loaded) events.current.onBasemapFallback();
     }, 7500) : undefined;
     remove = () => {window.clearTimeout(deadline); tile.remove();};
@@ -332,7 +334,7 @@ export function WorkspaceMap(props: Props) {
     tile.once('tileload', ready);
     tile.on('tileerror', () => { failed++; });
     tile.on('load', () => {
-      if (isEsri && !loaded && failed) events.current.onBasemapFallback();
+      if (fallbackOnFailure && !loaded && failed) events.current.onBasemapFallback();
       else if (!loaded && failed) events.current.onTileError('底图瓦片未加载，请检查网络或切换底图。');
     });
     tile.addTo(view);
@@ -365,6 +367,7 @@ export function WorkspaceMap(props: Props) {
         old.previous?.remove();
         old.layer.remove();
         overlays.current.delete(id);
+        if (!current) events.current.onLayerProgress(id, null);
       }
     }
     active.forEach((item, index) => {
@@ -393,6 +396,9 @@ export function WorkspaceMap(props: Props) {
         if (old && old.layer !== previous) old.layer.remove();
         previous?.setZIndex((index + 1) * 2 - 1);
         const entry: Overlay = {data: item, layer: tile, previous};
+        const finishEmptyView = trackTiles(tile, item.title, progress => {
+          if (overlays.current.get(item.id) === entry) events.current.onLayerProgress(item.id, progress);
+        });
         tile.once('tileload', () => {
           entry.ready = true;
           entry.previous?.remove();
@@ -400,6 +406,7 @@ export function WorkspaceMap(props: Props) {
         });
         overlays.current.set(item.id, entry);
         tile.addTo(view);
+        finishEmptyView();
         return;
       } else if (item.geojson) {
         layer = L.geoJSON(item.geojson, {

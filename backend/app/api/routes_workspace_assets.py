@@ -116,7 +116,6 @@ async def tile(request: Request, asset_id: AssetId, z: int, x: int, y: int,
 
 def _tile(asset_id, z, x, y, display, store):
     assets.asset_get(store, asset_id)
-    assets.initialize_gee()
     with tile_stage("map_ref"):
         fetcher = (layer_styles.tile_fetcher(store, layer_styles.asset_url(asset_id), display)
                    if display else assets.tiles(store, asset_id))
