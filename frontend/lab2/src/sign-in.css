@@ -143,12 +143,13 @@ body:has(.sign-in) {
 .sign-in-card .error { color: #783a25; }
 
 .sign-in-action {
-  position: relative;
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
   min-height: 46px;
   margin-top: 6px;
-  padding: 9px 30px;
+  padding: 9px 16px;
   color: #fff;
   background: #163c53;
   border: 1px solid #163c53;
@@ -160,12 +161,6 @@ body:has(.sign-in) {
 .sign-in-action:hover { background: #20546b; }
 .sign-in-action:focus-visible,
 .sign-in-credit:focus-visible { outline: 2px solid #0f4c81; }
-
-.sign-in-action span {
-  position: absolute;
-  right: 14px;
-  font-size: 16px;
-}
 
 .sign-in-credit {
   position: absolute;

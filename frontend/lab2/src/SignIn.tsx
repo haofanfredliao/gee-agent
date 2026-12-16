@@ -1,4 +1,5 @@
 import {useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties} from 'react';
+import {AccessBrand} from './AccessBrand';
 import {loginThemes} from './loginImagery';
 import {SignInPetal} from './SignInPetal';
 import {copy} from './copy';
@@ -133,8 +134,8 @@ export function SignIn({href, issue}: {href: string; issue: string}) {
       <h1 id={`${id}-title`}>{copy.productName}</h1>
       <p>{copy.signIn.description}</p>
       {issue && <p className="error" role="alert">{issue}</p>}
-      <a className="sign-in-action" href={href}>{copy.signIn.connect}
-        <span aria-hidden="true">→</span>
+      <a className="sign-in-action" href={href}>
+        <AccessBrand name="google" />{copy.signIn.connect}
       </a>
     </section>
     <div className="sign-in-mark">

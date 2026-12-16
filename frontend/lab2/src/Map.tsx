@@ -3,7 +3,6 @@ import L from 'leaflet';
 import {AnalysisTiles} from './AnalysisTiles';
 import {trackTiles, type LayerProgress} from './LayerProgress';
 import {ApiError, type AnalysisSource, type Bbox, type DrawingLayer, type GeometryInput, type MapLayer, type Position} from './api';
-import type {VectorStyle} from './VectorBasemap';
 import {drawingColor} from './drawings';
 import '@geoman-io/leaflet-geoman-free';
 import '@geoman-io/leaflet-geoman-free/dist/leaflet-geoman.css';
@@ -16,14 +15,21 @@ function outlineStyle(color: string): L.PathOptions {
 function isDrawMode(mode: MapMode): mode is keyof typeof drawModes {
   return Object.hasOwn(drawModes, mode);
 }
-export type BaseMap = 'esri' | 'light' | 'street' | 'satellite' | VectorStyle;
+export const basemapOptions = [
+  {key: 'light', name: 'CARTO 浅色'},
+  {key: 'liberty', name: 'OpenFreeMap 经典街道'},
+  {key: 'street', name: 'OSM 街道'},
+  {key: 'satellite', name: 'Esri 卫星影像'},
+  {key: 'dark', name: 'OpenFreeMap 深色'},
+] as const;
+export type BaseMap = typeof basemapOptions[number]['key'];
 export const basemapKey = 'gee-workbench-basemap';
 export function preferredBasemap(): BaseMap {
   try {
     const saved = localStorage.getItem(basemapKey);
-    if (saved === 'street' || saved === 'satellite' || saved === 'light' || saved === 'liberty' || saved === 'dark' || saved === 'esri') return saved;
+    return basemapOptions.find(item => item.key === saved)?.key ?? basemapOptions[0].key;
   } catch { /* Browser storage can be unavailable. */ }
-  return 'light';
+  return basemapOptions[0].key;
 }
 
 interface Props {
@@ -53,10 +59,6 @@ interface Props {
 }
 
 const basemaps = {
-  esri: {
-    url: 'https://services.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',
-    credit: 'Sources: <a href="https://goto.arcgisonline.com/maps/World_Light_Gray_Base">Esri</a>, HERE, Garmin, © OpenStreetMap contributors, and the GIS user community',
-  },
   street: {
     url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
     credit: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
@@ -321,8 +323,8 @@ export function WorkspaceMap(props: Props) {
       ? props.cartoBasemapUrl && {...basemaps.carto, url: props.cartoBasemapUrl}
       : basemaps[choice];
     if (!base) return;
-    const tile = L.tileLayer(base.url, {attribution: base.credit, maxZoom: 18, maxNativeZoom: props.base === 'esri' ? 16 : 18});
-    const fallbackOnFailure = choice === 'esri' || choice === 'light';
+    const tile = L.tileLayer(base.url, {attribution: base.credit, maxZoom: 18, maxNativeZoom: 18});
+    const fallbackOnFailure = choice === 'light';
     let loaded = 0;
     let failed = 0;
     const deadline = fallbackOnFailure ? window.setTimeout(() => {

@@ -7,7 +7,7 @@ import {copy} from './copy';
 import {Icon, IconButton} from './Icon';
 import {LayerProgressPopover, preparation, type LayerProgress} from './LayerProgress';
 import {Figure, suggestChart, type PlotView} from './Charts';
-import {basemapKey, preferredBasemap, WorkspaceMap, type BaseMap, type MapMode} from './Map';
+import {basemapKey, basemapOptions, preferredBasemap, WorkspaceMap, type BaseMap, type MapMode} from './Map';
 import {drawingCounts, drawingId, drawingKey, geometryBounds, readDrawings, shapeNames} from './drawings';
 import {api as request, ApiError, scopedUrl, assetUrl, runsUrl, workspace, type Asset, type AssetDetail, type Bbox, type GeometryInput,
         type AnalysisSource, type ComposerReference, type DrawingFeature, type DrawingLayer,
@@ -77,7 +77,8 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   const [mode, setMode] = useState<MapMode>('navigate');
   const [base, setBase] = useState<BaseMap>(preferredBasemap);
   const [basemapFallback, setBasemapFallback] = useState(false);
-  const actualBase = basemapFallback ? 'street' : base === 'light' && info && !info.carto_basemap_url ? 'esri' : base;
+  const cartoUnavailable = base === 'light' && info && !info.carto_basemap_url;
+  const actualBase = basemapFallback || cartoUnavailable ? 'street' : base;
   const [assetWidth, setAssetWidth] = useState<number>();
   const [agentWidth, setAgentWidth] = useState<number>();
   const [layoutRevision, setLayoutRevision] = useState(0);
@@ -779,10 +780,7 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
       <details className="basemap-switch surface">
         <summary><Icon name="layers" /> 底图</summary>
         <div className="basemap-options">
-          {([{key: 'esri', name: 'Esri 浅灰', available: true}, {key: 'liberty', name: '清爽街道', available: true},
-            {key: 'dark', name: '深灰', available: true}, {key: 'satellite', name: '卫星', available: true},
-            {key: 'street', name: 'OSM 街道', available: true}, {key: 'light', name: 'CARTO 浅色', available: Boolean(info?.carto_basemap_url)}] as const)
-            .filter(item => item.available).map(item =>
+          {basemapOptions.filter(item => item.key !== 'light' || info?.carto_basemap_url).map(item =>
               <button type="button" key={item.key} aria-pressed={item.key === actualBase}
                 onClick={event => {
                   setBase(item.key); setBasemapFallback(false); setMapNotice('');

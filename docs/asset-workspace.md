@@ -12,7 +12,7 @@
 - Agent 的「运行详情」提供输入快照、实际使用的要素、数据处理和参数、结果入口。点采样从图层取点，区域统计分别计算图层中的多边形和矩形。图表可从结果卡展开，调节图型、列和分组。
 - 工作台资产库保存引用和来源。工作台重命名和移出只修改本机资产记录。任务历史、图表和已经发起的任务依然可以解析原有引用。
 
-本地工作台默认使用 OpenStreetMap 街道底图，卫星底图采用 Esri World Imagery。要启用 CARTO 浅色底图，可以在 CARTO 申请网站瓦片 key，在项目根目录的 `.env` 增加 `WORKBENCH_CARTO_BASEMAP_KEY=你的瓦片key`，然后重启 FastAPI。该 key 用于浏览器的底图瓦片 URL。项目资产和分析图层继续通过 FastAPI 使用本机 GEE 授权。 [CARTO 瓦片 key](https://www.carto.com/basemaps/apikey/index.html) · [OpenStreetMap 瓦片使用规则](https://operations.osmfoundation.org/policies/tiles/) · [Esri World Imagery](https://support.esri.com/en-us/knowledge-base/is-it-possible-to-use-the-world-imagery-with-metadata-we-000014345)
+工作台默认使用 CARTO 浅色底图，瓦片加载失败时临时回退到 OSM 街道。卫星底图采用 Esri World Imagery。本机可以在项目根目录的 `.env` 设置 `WORKBENCH_CARTO_BASEMAP_KEY=你的瓦片key`，然后重启 FastAPI。未配置时使用 OSM 街道。该 key 用于浏览器的底图瓦片 URL。项目资产和分析图层继续通过 FastAPI 使用本机 GEE 授权。 [CARTO 瓦片 key](https://www.carto.com/basemaps/apikey/index.html) · [OpenStreetMap 瓦片使用规则](https://operations.osmfoundation.org/policies/tiles/) · [Esri World Imagery](https://support.esri.com/en-us/knowledge-base/is-it-possible-to-use-the-world-imagery-with-metadata-we-000014345)
 
 通用栅格预览使用首波段分位数拉伸，单点读数显示原始像元值和标称尺度。影像集预览取最早一景，分析时需提供时段和空间范围。
 

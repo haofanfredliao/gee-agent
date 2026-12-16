@@ -340,6 +340,8 @@ th { background: var(--neutral); position: sticky; top: 0; }
 }
 .access-card h1, .access-top h2 {font-size: 21px;}
 .access-card p {color: var(--muted-text); font-size: 13px;}
+.access-brand {width: 20px; height: 20px; flex: none;}
+.button.access-authorize {gap: 8px; min-height: 44px; border-radius: 11px; font-size: 13px;}
 .access-card .error {color: var(--danger-text);}
 .access-top {display: flex; align-items: center; gap: 12px; justify-content: space-between;}
 .access-top h2:focus {outline: none;}

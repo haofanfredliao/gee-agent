@@ -1,5 +1,6 @@
 import {useEffect, useId, useRef, useState, type FormEvent, type ReactNode, type RefObject} from 'react';
 import {api, ApiError} from './api';
+import {AccessBrand} from './AccessBrand';
 import {AccountMenu, AccountSettings} from './AccountMenu';
 import {IconButton} from './Icon';
 import {SignIn} from './SignIn';
@@ -130,8 +131,13 @@ function ProjectSelector({session, active, error, oauthResult, reconnect, discov
   return <>
     {!active && !session.workspaces?.length && session.earth_connected && candidates === null && <p>{copy.account.projectRequired}</p>}
     {displayedProblem && <p className="error" role="alert">{displayedProblem}</p>}
-    {!session.earth_connected && <a className="button primary"
-      href={start('earth', reconnect || oauthResult === 'earth_consent_required')}>授权 Earth Engine</a>}
+    {!session.earth_connected && <>
+      <p>{copy.account.permissions}</p>
+      <a className="button primary access-authorize"
+        href={start('earth', reconnect || oauthResult === 'earth_consent_required')}>
+        <AccessBrand name="earth" />{copy.account.authorizeEarth}
+      </a>
+    </>}
     {Boolean(session.workspaces?.length) && <div className="access-list">
       {session.workspaces?.map(project => <button key={project.id} disabled={busy || !session.earth_connected}
         aria-current={project.id === active?.id ? 'true' : undefined}
@@ -140,15 +146,9 @@ function ProjectSelector({session, active, error, oauthResult, reconnect, discov
         <small>{selecting === project.project_id ? '验证中…' : project.can_map ? '可计算、可上图' : '可计算，缺少上图权限'}</small>
       </button>)}
     </div>}
-    {session.earth_connected && <form className="access-input" onSubmit={submit}>
-      <label htmlFor="access-project-id">Project ID</label>
-      <div><input id="access-project-id" value={id} autoComplete="off" spellCheck={false}
-        onChange={event => setId(event.target.value)} placeholder="粘贴 Project ID" />
-        <button className="primary" disabled={busy || !id.trim()}>{selecting && selecting === id.trim() ? '验证中…' : '连接项目'}</button></div>
-    </form>}
     {session.earth_connected && <div className="access-discover">
       {discovery === 'connected' ?
-        <button disabled={busy || discovering} onClick={() => void discover(undefined, Boolean(discovered))}>
+        <button disabled={busy || discovering} aria-busy={discovering} onClick={() => void discover(undefined, Boolean(discovered))}>
           {discovering ? '查找中…' : discovered ? '刷新项目列表' : '查找我的项目'}</button> :
         <a className="button" href={start('projects', discovery === 'reconnect')}>授权查找我的项目</a>}
       {extra && (extra.length || next ? <div className="access-list" aria-label="发现的云项目">
@@ -160,6 +160,12 @@ function ProjectSelector({session, active, error, oauthResult, reconnect, discov
         {next && <button disabled={busy || discovering} onClick={() => void discover(next)}>加载更多</button>}
       </div> : <p role="status">{copy.account.noProjects}</p>)}
     </div>}
+    {session.earth_connected && <form className="access-input" onSubmit={submit}>
+      <label htmlFor="access-project-id">Project ID</label>
+      <div><input id="access-project-id" value={id} autoComplete="off" spellCheck={false}
+        onChange={event => setId(event.target.value)} placeholder="粘贴 Project ID" />
+        <button className="primary" disabled={busy || !id.trim()}>{selecting && selecting === id.trim() ? '验证中…' : '连接项目'}</button></div>
+    </form>}
     <div className="access-footer">
       <a href="https://code.earthengine.google.com/register" target="_blank" rel="noreferrer">注册 Earth Engine 项目</a>
     </div>
@@ -279,7 +285,8 @@ export function Access({renderWorkspace}: {renderWorkspace: (identity?: Workspac
   if (!session.account) return <SignIn href={start('connect')} issue={issue} />;
 
   const projectPicker = <ProjectSelector session={session} active={active} error={issue}
-    oauthResult={callback} reconnect={reconnect} discoverOnOpen={panel === 'discover'} selecting={selecting}
+    oauthResult={callback} reconnect={reconnect} discoverOnOpen={panel === 'discover' ||
+      (!active && !discovered && session.earth_connected === true)} selecting={selecting}
     onSelect={select} discovered={discovered} onDiscover={setDiscovered} />;
   const accountMenu = <AccountMenu account={session.account} trigger={avatar} openSettings={() => setPanel('account')}
     manageProjects={active ? () => setPanel('projects') : undefined} logout={logout} />;

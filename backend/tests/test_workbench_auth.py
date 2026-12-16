@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
+from time import time
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -61,7 +62,7 @@ class HostedWorkbenchTest(TestCase):
             exchange.assert_called_once()
         start = client.get("/api/auth/google/start/earth", follow_redirects=False)
         query = parse_qs(urlsplit(start.headers["location"]).query)
-        self.assertIn(EARTH, query["scope"][0].split())
+        self.assertTrue({EARTH, PROJECTS}.issubset(query["scope"][0].split()))
         params["state"] = query["state"][0]
         tokens = {"scope": EARTH, "access_token": "private-token", "refresh_token": "private-refresh", "expires_in": 3600}
         with patch.object(self.store, "exchange", return_value=({"sub": "other"}, tokens)):
@@ -82,17 +83,18 @@ class HostedWorkbenchTest(TestCase):
         self.assertEqual(client.post("/api/auth/logout", json={}, headers=self.headers).status_code, 200)
         self.assertIsNone(client.get("/api/auth/session").json()["account"])
 
-    def test_connect_gets_identity_and_earth_engine_then_restores_the_existing_workspace(self):
+    def test_connect_gets_both_grants_and_lists_projects_then_restores_the_existing_workspace(self):
         client = self.client()
         identity = {"sub": "both", "email": "member@example.com"}
-        grant = {"scope": f"openid email profile {EARTH}", "access_token": "earth-access",
-                 "refresh_token": "earth-refresh", "expires_in": 3600}
+        grant = {"scope": f"openid email profile {EARTH} {PROJECTS}", "access_token": "combined-access",
+                 "refresh_token": "combined-refresh", "expires_in": 3600}
         for returning in (False, True):
             start = client.get("/api/auth/google/start/connect", follow_redirects=False)
             query = parse_qs(urlsplit(start.headers["location"]).query)
-            self.assertEqual(set(query["scope"][0].split()), {"openid", "email", "profile", EARTH})
+            self.assertEqual(set(query["scope"][0].split()), {"openid", "email", "profile", EARTH, PROJECTS})
             self.assertEqual(query["prompt"], ["select_account"])
             self.assertEqual(query["access_type"], ["offline"])
+            self.assertEqual(query["include_granted_scopes"], ["true"])
             self.assertNotIn("login_hint", query)
             with patch.object(self.store, "exchange", return_value=(identity, grant)) as exchange:
                 reply = client.get(CALLBACK, params={"state": query["state"][0], "code": "auth-code"}, follow_redirects=False)
@@ -100,24 +102,33 @@ class HostedWorkbenchTest(TestCase):
             exchange.assert_called_once()
             info = client.get("/api/auth/session").json()
             self.assertTrue(info["earth_connected"])
-            self.assertFalse(info["discovery_connected"])
+            self.assertTrue(info["discovery_connected"])
             if not returning:
                 self.assertIsNone(info["active_workspace"])
+                upstream = httpx.Response(200, json={"projects": [{"projectId": "project-first"}]})
+                with patch("backend.app.api.routes_auth._google_request", return_value=upstream) as request:
+                    self.assertEqual(client.get("/api/auth/projects/discover").json()["projects"][0]["id"], "project-first")
+                self.assertEqual(request.call_args.args[0].headers["Authorization"], "Bearer combined-access")
                 workspace = self.scope(client, "project-first")
                 client.post("/api/auth/logout", json={}, headers=self.headers).raise_for_status()
                 grant = {key: value for key, value in grant.items() if key != "refresh_token"}
             else:
                 self.assertEqual(info["active_workspace"], workspace)
                 self.assertEqual(client.get(f"/api/workbench/w/{workspace}/workspace").json()["project"], "project-first")
+        account = self.store.account(client.cookies[SESSION_COOKIE])
+        with self.store.connect() as db:
+            grants = db.execute("SELECT payload FROM grants WHERE account_id=?", (account["id"],)).fetchall()
+        self.assertEqual(len(grants), 1)
+        self.assertEqual(self.store._decrypt(grants[0]["payload"])["refresh_token"], "combined-refresh")
         start = client.get("/api/auth/google/start/projects", follow_redirects=False)
         query = parse_qs(urlsplit(start.headers["location"]).query)
         self.assertEqual(set(query["scope"][0].split()), {"openid", "email", "profile", PROJECTS})
         self.assertEqual(query["login_hint"], [identity["sub"]])
         self.assertNotIn("prompt", query)
 
-    def test_connect_keeps_login_when_earth_permission_or_refresh_token_is_missing(self):
-        for scope, expected in (("openid email profile", "earth_scope_missing"), (EARTH, "earth_consent_required")):
-            with self.subTest(expected=expected):
+    def test_partial_consent_retains_login_and_allows_manual_project_connection(self):
+        for scope, expected in (("openid email profile", "earth_scope_missing"), (EARTH, "connected")):
+            with self.subTest(scope=scope):
                 client = self.client()
                 start = client.get("/api/auth/google/start/connect", follow_redirects=False)
                 query = parse_qs(urlsplit(start.headers["location"]).query)
@@ -127,12 +138,53 @@ class HostedWorkbenchTest(TestCase):
                 self.assertIn(f"auth={expected}", reply.headers["location"])
                 info = client.get("/api/auth/session").json()
                 self.assertIsNotNone(info["account"])
-                self.assertFalse(info["earth_connected"])
-                start = client.get("/api/auth/google/start/earth", params={"consent": expected.endswith("required")},
-                                   follow_redirects=False)
+                self.assertEqual(info["earth_connected"], scope == EARTH)
+                self.assertFalse(info["discovery_connected"])
+                if info["earth_connected"]:
+                    with patch("backend.app.api.routes_auth.probe_project", return_value=True) as probe:
+                        result = client.post("/api/auth/projects/select", json={"project_id": "project-first"}, headers=self.headers)
+                    self.assertEqual(result.status_code, 200)
+                    probe.assert_called_once_with("access", "project-first")
+                start = client.get("/api/auth/google/start/earth", follow_redirects=False)
                 query = parse_qs(urlsplit(start.headers["location"]).query)
-                self.assertEqual(query.get("prompt"), ["consent"] if expected.endswith("required") else None)
+                self.assertNotIn("prompt", query)
+                self.assertTrue({EARTH, PROJECTS}.issubset(query["scope"][0].split()))
                 self.assertEqual(query["login_hint"], [expected])
+
+    def test_combined_token_without_refresh_enables_discovery_and_falls_back_to_legacy_grant(self):
+        client = self.client("existing")
+        account = self.store.account(client.cookies[SESSION_COOKIE])
+        self.store.save_grant(account["id"], "earth", {
+            "scope": EARTH, "access_token": "legacy-access", "refresh_token": "legacy-refresh", "expires_in": 3600,
+        })
+        start = client.get("/api/auth/google/start/earth", follow_redirects=False)
+        query = parse_qs(urlsplit(start.headers["location"]).query)
+        tokens = {"scope": f"{EARTH} {PROJECTS}", "access_token": "combined-access", "expires_in": 300}
+        with patch.object(self.store, "exchange", return_value=({"sub": "existing"}, tokens)):
+            reply = client.get(CALLBACK, params={"state": query["state"][0], "code": "auth-code"}, follow_redirects=False)
+        self.assertIn("auth=connected", reply.headers["location"])
+        self.assertTrue(client.get("/api/auth/session").json()["discovery_connected"])
+        self.assertEqual(self.store.access_token(account["id"], "projects"), "combined-access")
+        with patch("backend.app.services.workbench_auth.time", return_value=time() + 301), patch(
+                "backend.app.services.workbench_auth.httpx.post") as refresh:
+            result = client.get("/api/auth/projects/discover")
+            self.assertEqual(result.status_code, 401)
+            self.assertEqual(self.store.access_token(account["id"], "earth"), "legacy-access")
+        refresh.assert_not_called()
+
+    def test_combined_grant_refresh_is_shared_by_earth_engine_and_discovery(self):
+        client = self.client("combined-refresh")
+        account_id = self.store.account(client.cookies[SESSION_COOKIE])["id"]
+        both = f"{EARTH} {PROJECTS}"
+        self.store.save_grant(account_id, "earth", {
+            "scope": both, "access_token": "expired", "refresh_token": "refresh", "expires_in": 0,
+        })
+        upstream = httpx.Response(200, json={"scope": both, "access_token": "renewed", "expires_in": 3600},
+                                  request=httpx.Request("POST", "https://oauth2.googleapis.com/token"))
+        with patch("backend.app.services.workbench_auth.httpx.post", return_value=upstream) as refresh:
+            self.assertEqual(self.store.access_token(account_id, "projects"), "renewed")
+            self.assertEqual(self.store.access_token(account_id, "earth"), "renewed")
+        refresh.assert_called_once()
 
     def test_history_assets_and_ids_do_not_cross_accounts_or_projects(self):
         a, b = self.client("user-a"), self.client("user-b")

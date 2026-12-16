@@ -1,6 +1,6 @@
 # Google 登录与 GEE 项目验收
 
-点击「使用 Google 连接 Earth Engine」，在同一次 Google 跳转中确认账号并授予 Earth Engine 只读权限。首次连接后进入项目选择页。已连接的账号会恢复上次使用的项目，授权可刷新时由后端处理。项目选择页可粘贴 Project ID，或按需授权列出账号可见的云项目。连接时使用当前账号和所选项目实际执行最小计算，并请求一张 GEE 瓦片。只具备计算权限的项目会标注其能力。[Earth Engine 授权范围](https://developers.google.com/earth-engine/guides/auth#details_on_scopes) · [Google 项目发现](https://docs.cloud.google.com/resource-manager/reference/rest/v3/projects/search)
+点击「使用 Google 连接 Earth Engine」，在同一次 Google 跳转中确认账号并授予 Earth Engine 只读权限和云项目查找权限。首次连接后自动加载项目列表，已连接的账号会恢复上次使用的项目。授权可刷新时由后端处理。只授予 Earth Engine 权限时，可以直接粘贴 Project ID，也可以之后补授权。连接时使用当前账号和所选项目实际执行最小计算，并请求一张 GEE 瓦片。只具备计算权限的项目会标注其能力。[Earth Engine 授权范围](https://developers.google.com/earth-engine/guides/auth#details_on_scopes) · [Google 项目发现](https://docs.cloud.google.com/resource-manager/reference/rest/v3/projects/search)
 
 ## 需在 Google Cloud Console 完成
 

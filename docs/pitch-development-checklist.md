@@ -35,9 +35,9 @@
 
 ## 第 3 轮 · 默认底图与回退（P0）
 
-默认使用 Esri Light Gray Canvas 的公开栅格底图，显示 Esri 和数据提供者署名。本机实测可直接读取瓦片。保留卫星、OSM 街道和已有 CARTO 选项。保存用户主动选择，默认瓦片加载失败时临时回退到街道底图。[Esri 底图说明](https://doc.arcgis.com/en/data-appliance/7.2/maps/world-light-gray-base.htm)
+默认使用 CARTO 浅色底图并保留数据署名。此前保存 Esri 浅灰的浏览器会采用 CARTO 浅色。保存用户主动选择，未配置 CARTO 瓦片 key 或默认瓦片加载失败时，临时使用 OSM 街道。[CARTO 瓦片 key](https://www.carto.com/basemaps/apikey/index.html)
 
-- [x] 验证 Esri 接口返回真实的 256×256 瓦片，Chrome 检查默认瓦片来源和署名。
+- [x] Chrome 检查 CARTO 默认瓦片来源、署名和旧偏好迁移。
 - [x] 选卫星或街道后刷新，恢复用户选的底图。
 - [x] 模拟默认瓦片无法加载，页面回退到街道底图，临时回退不覆盖用户偏好。
 

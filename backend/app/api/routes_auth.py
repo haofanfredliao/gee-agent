@@ -84,7 +84,7 @@ def _grant_notice(store: AccountStore, account, kind: str, tokens: dict) -> str:
     try:
         store.save_grant(account["id"], kind, tokens)
     except WorkflowError as exc:
-        if exc.code in {"google_refresh_missing", "gee_reconnect"}:
+        if exc.code == "gee_reconnect":
             return f"{kind}_consent_required"
         if exc.code == "google_scope_missing":
             return f"{kind}_scope_missing"

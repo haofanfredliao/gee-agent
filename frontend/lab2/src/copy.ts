@@ -10,7 +10,9 @@ export const copy = {
     projects: '管理 GEE 项目',
     closeDialog: '关闭（Esc）',
     connectProject: '连接 Earth Engine 项目',
-    projectRequired: '连接一个 Earth Engine 项目后，即可打开工作台。已有项目时，可以查找项目或直接粘贴 Project ID。',
+    authorizeEarth: '授权 Earth Engine',
+    permissions: '授予 Earth Engine 只读权限，并允许工作台查找你可访问的 Google Cloud 项目。',
+    projectRequired: '选择一个项目，或粘贴 Project ID 开始使用。',
     noProjects: '未找到可添加的云项目。你可以粘贴管理员提供的 Project ID，或注册一个 Earth Engine 项目。',
   },
   conversation: {

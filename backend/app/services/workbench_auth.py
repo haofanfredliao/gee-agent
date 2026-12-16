@@ -26,6 +26,8 @@ from backend.app.core.errors import WorkflowError
 IDENTITY = "openid email profile"
 EARTH = "https://www.googleapis.com/auth/earthengine.readonly"
 PROJECTS = "https://www.googleapis.com/auth/cloudplatformprojects.readonly"
+COMBINED = "earth_projects"
+GRANT_SCOPES = {"earth": {EARTH}, "projects": {PROJECTS}, COMBINED: {EARTH, PROJECTS}}
 AUTHORIZE = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN = "https://oauth2.googleapis.com/token"
 SESSION_COOKIE = "gee_workbench_session"
@@ -157,12 +159,13 @@ class AccountStore:
             db.execute("INSERT INTO oauth_attempts VALUES (?, ?, ?, ?, ?, ?)",
                        (_hash(state), verifier, nonce, kind, account["id"] if account else None,
                         int(time()) + STATE_LIFETIME))
-        scope = {"connect": EARTH, "earth": EARTH, "projects": PROJECTS}.get(kind)
+        scope = {"connect": f"{EARTH} {PROJECTS}", "earth": f"{EARTH} {PROJECTS}", "projects": PROJECTS}.get(kind)
         params = {"client_id": self.config.client_id, "redirect_uri": self.config.redirect_uri,
                   "response_type": "code", "scope": IDENTITY + (f" {scope}" if scope else ""),
                   "state": state, "nonce": nonce, "code_challenge": challenge, "code_challenge_method": "S256"}
         if scope:
             params["access_type"] = "offline"
+            params["include_granted_scopes"] = "true"
         if kind in {"login", "connect"}:
             params["prompt"] = "select_account"
         else:
@@ -192,20 +195,23 @@ class AccountStore:
 
     def has_grant(self, account_id: str, kind: str) -> bool:
         with self.connect() as db:
-            return db.execute("SELECT 1 FROM grants WHERE account_id=? AND kind=?", (account_id, kind)).fetchone() is not None
+            return db.execute("SELECT 1 FROM grants WHERE account_id=? AND kind IN (?, ?)",
+                              (account_id, kind, COMBINED)).fetchone() is not None
 
     def save_grant(self, account_id: str, kind: str, tokens: dict) -> None:
-        required = EARTH if kind == "earth" else PROJECTS
-        if required not in tokens.get("scope", "").split():
+        granted = set(tokens.get("scope", "").split())
+        if not GRANT_SCOPES[kind] <= granted:
             raise WorkflowError("google_scope_missing", "尚未授予所需的 Google 权限。", 403)
+        if GRANT_SCOPES[COMBINED] <= granted:
+            kind = COMBINED
         with self._token_lock, self.connect() as db:
             refresh = tokens.get("refresh_token")
             if not refresh:
                 row = db.execute("SELECT payload FROM grants WHERE account_id=? AND kind=?", (account_id, kind)).fetchone()
                 if row:
                     refresh = self._decrypt(row["payload"]).get("refresh_token")
-            if not refresh:
-                raise WorkflowError("google_refresh_missing", "Google 未返回持续授权，请重新连接。", 403)
+            # A previously approved account can receive an access token alone.
+            # Use it immediately and request renewed consent only when it expires.
             self._store_grant(db, account_id, kind, tokens, refresh)
             self._cached_token.cache_clear()
 
@@ -215,7 +221,7 @@ class AccountStore:
         except (InvalidToken, ValueError) as exc:
             raise WorkflowError("gee_reconnect", "无法读取旧授权，请重新连接 Google。", 401) from exc
 
-    def _store_grant(self, db, account_id: str, kind: str, tokens: dict, refresh: str):
+    def _store_grant(self, db, account_id: str, kind: str, tokens: dict, refresh: str | None):
         payload = self.config.cipher.encrypt(json.dumps({
             "refresh_token": refresh, "access_token": tokens["access_token"],
             "expires_at": int(time()) + int(tokens["expires_in"]),
@@ -233,28 +239,40 @@ class AccountStore:
 
     def _load_token(self, account_id: str, kind: str) -> tuple[str, int]:
         with self.connect() as db:
-            row = db.execute("SELECT payload FROM grants WHERE account_id=? AND kind=?", (account_id, kind)).fetchone()
-        if not row:
-            raise WorkflowError("gee_reconnect", "请先连接 Google 授权。", 401)
-        grant = self._decrypt(row["payload"])
-        if grant["expires_at"] > time() + 90:
-            return grant["access_token"], grant["expires_at"]
+            rows = db.execute("SELECT kind, payload FROM grants WHERE account_id=? AND kind IN (?, ?) "
+                              "ORDER BY kind=? DESC", (account_id, kind, COMBINED, COMBINED)).fetchall()
+        expired = []
+        for row in rows:
+            grant = self._decrypt(row["payload"])
+            if grant["expires_at"] > time() + 90:
+                return grant["access_token"], grant["expires_at"]
+            expired.append((row, grant))
+        for row, grant in expired:
+            refreshed = self._refresh_grant(account_id, row, grant)
+            if refreshed:
+                return refreshed
+        raise WorkflowError("gee_reconnect", "Google 授权已失效，请重新连接。", 401)
+
+    def _refresh_grant(self, account_id: str, row, grant: dict) -> tuple[str, int] | None:
+        kind = row["kind"]
         try:
-            response = httpx.post(TOKEN, data={"grant_type": "refresh_token", "refresh_token": grant["refresh_token"],
-                                  "client_id": self.config.client_id, "client_secret": self.config.client_secret}, timeout=12)
-            if response.status_code in {400, 401} and response.json().get("error") == "invalid_grant":
-                with self.connect() as db:
-                    db.execute("DELETE FROM grants WHERE account_id=? AND kind=? AND payload=?",
-                               (account_id, kind, row["payload"]))
-                raise WorkflowError("gee_reconnect", "Google 授权已失效，请重新连接。", 401)
-            response.raise_for_status()
-            refreshed = response.json()
+            if grant["refresh_token"]:
+                response = httpx.post(TOKEN, data={"grant_type": "refresh_token", "refresh_token": grant["refresh_token"],
+                                      "client_id": self.config.client_id, "client_secret": self.config.client_secret}, timeout=12)
+                if response.status_code not in {400, 401} or response.json().get("error") != "invalid_grant":
+                    response.raise_for_status()
+                    refreshed = response.json()
+                    if "scope" not in refreshed or GRANT_SCOPES[kind] <= set(refreshed["scope"].split()):
+                        with self.connect() as db:
+                            self._store_grant(db, account_id, kind, refreshed,
+                                              refreshed.get("refresh_token") or grant["refresh_token"])
+                        return refreshed["access_token"], int(time()) + int(refreshed["expires_in"])
             with self.connect() as db:
-                self._store_grant(db, account_id, kind, refreshed,
-                                  refreshed.get("refresh_token") or grant["refresh_token"])
+                db.execute("DELETE FROM grants WHERE account_id=? AND kind=? AND payload=?",
+                           (account_id, kind, row["payload"]))
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             raise WorkflowError("google_connection", "暂时无法连接 Google，请稍后重试。", 503) from exc
-        return refreshed["access_token"], int(time()) + int(refreshed["expires_in"])
+        return None
 
     @staticmethod
     def _access(row) -> WorkspaceAccess:
