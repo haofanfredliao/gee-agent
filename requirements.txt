@@ -7,6 +7,7 @@ streamlit>=1.28.0
 streamlit-ace>=0.1.1
 pandas>=2.0.0
 chromadb>=0.4.0
-earthengine-api>=0.1.0
+earthengine-api==1.7.16
+cryptography>=46.0.5,<47
 openai>=1.0.0
 python-dotenv

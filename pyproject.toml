@@ -13,7 +13,8 @@ dependencies = [
     "streamlit>=1.28.0",
     "pandas>=2.0.0",
     "chromadb>=0.4.0",
-    "earthengine-api>=0.1.0",
+    "earthengine-api==1.7.16",
+    "cryptography>=46.0.5,<47",
     "pip>=26.0.1",
     "folium>=0.20.0",
     "streamlit-folium>=0.26.2",
@@ -23,6 +24,19 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest", "black"]
+
+[dependency-groups]
+workbench = [
+    "anyio>=4",
+    "cryptography>=46.0.5,<47",
+    "earthengine-api==1.7.16",
+    "fastapi>=0.109.0",
+    "httpx>=0.26.0",
+    "pydantic>=2.0",
+    "python-dotenv>=1.0",
+    "pyyaml>=6.0.0",
+    "uvicorn[standard]>=0.27.0",
+]
 
 [tool.setuptools.packages.find]
 include = ["backend*", "frontend*"]

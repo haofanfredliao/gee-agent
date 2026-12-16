@@ -1,0 +1,727 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-13",
+  "evidence_legend": {
+    "automated_live": "可运行真实评测，结果随模型和公开数据变化",
+    "historical": "在文档或运行记录中留下的历史验收证据",
+    "known_failure": "独立复现的当前缺口，可用诊断入口重跑，不计通过",
+    "pending": "待办题，未计入通过"
+  },
+  "suites": {
+    "frozen": {
+      "source": "evaluation/workbench_holdout.json",
+      "command": "UV_NO_CACHE=1 uv run --no-sync python -m evaluation.run_workbench",
+      "fixture": "真实 GEE 与模型。随机森林题复用已保存的课程样本子集。",
+      "sha256": "37a52f89ba3cfffa8ae2ebcdd239c16760526fd42a22d86263837c0d9009523c"
+    },
+    "intent": {
+      "source": "evaluation/verify_workbench_intent.py",
+      "command": "UV_NO_CACHE=1 uv run --no-sync python -m evaluation.verify_workbench_intent",
+      "fixture": "公开数据，临时工作区。除独立概念题外，先创建带统计产物的上一轮，检验新问题是否触发正确动作。"
+    },
+    "event": {
+      "source": "evaluation/verify_event_search.py",
+      "command": "UV_NO_CACHE=1 uv run --no-sync python -m evaluation.verify_event_search --check-display",
+      "fixture": "公开数据，临时工作区含无关历史样本与地图视野。图层追问绑定原始任务。"
+    },
+    "posthoc": {
+      "source": "evaluation/run_workbench.py",
+      "command": "UV_NO_CACHE=1 uv run --no-sync python -m evaluation.run_workbench --posthoc 94727",
+      "fixture": "公开地形。94727 和 316751 是已有通过记录的种子；通常可换新种子。"
+    },
+    "independent": {
+      "source": "evaluation/independent_acceptance.py",
+      "command": "UV_NO_CACHE=1 uv run --no-sync python -m evaluation.independent_acceptance --seed 3207947",
+      "fixture": "公开 DEM、分类栅格及标签样本，按种子确定区域和抽样。"
+    },
+    "workspace": {
+      "source": "evaluation/verify_asset_workspace.py",
+      "command": "UV_NO_CACHE=1 uv run --no-sync python -m evaluation.verify_asset_workspace",
+      "fixture": "需要原项目的正射影像及已授权的课程矢量；用临时工作区，仅创建本地引用。"
+    },
+    "migration": {
+      "source": "evaluation/verify_migration.py",
+      "command": "UV_NO_CACHE=1 uv run --no-sync python -m evaluation.verify_migration",
+      "fixture": "需要本机已有的课程年度 EVI 产物和原数据读权限。历史记录存在时同时核对旧路由迁移。"
+    },
+    "course": {
+      "source": "scripts/verify_lab2.py",
+      "command": "UV_NO_CACHE=1 uv run --no-sync python -m scripts.verify_lab2 --agent",
+      "fixture": "需要课程数据访问权限及旧端点。数值与当前独立课程计算比对。"
+    },
+    "overlap": {
+      "source": "evaluation/verify_legacy_overlap.py",
+      "command": "UV_NO_CACHE=1 uv run --no-sync python -m evaluation.verify_legacy_overlap",
+      "fixture": "公开数据和临时工作区。时间窗统计引用公开影像集；指数题引用其上一轮保存的合成产物。"
+    },
+    "named_regions": {
+      "source": "evaluation/verify_named_regions.py",
+      "command": "UV_NO_CACHE=1 uv run --no-sync python -m evaluation.audit_model_inputs evaluation.verify_named_regions",
+      "fixture": "公开地名服务、公开 Earth Engine 数据和临时工作区。地名查询依赖外部服务。"
+    },
+    "manual": {
+      "source": "docs/asset-workspace.md",
+      "fixture": "已记录的真实或浏览器验收。只有能从记录核对的原话标记为 recorded；操作场景和补写的问句分开标记。"
+    },
+    "gaps": {
+      "fixture": "候选题及其可验收输出。设计用于后续功能验收，当前不计通过。"
+    }
+  },
+  "cases": [
+    {
+      "id": "frozen.terrain-slope",
+      "suite": "frozen",
+      "query_form": "exact",
+      "query": "Use the SRTM DEM to calculate the mean slope in degrees inside the bounding box [-119.62, 37.70, -119.56, 37.75] at 30 m. Return a table.",
+      "expected": "30 m 平均坡度和独立 DEM 计算一致，交付表与 CSV。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "frozen.terrain-two-regions",
+      "suite": "frozen",
+      "query_form": "exact",
+      "query": "用 SRTM 分别计算 A (-122.47,37.75,-122.43,37.78) 和 B (-122.42,37.75,-122.38,37.78) 两个矩形的最低和最高海拔，30 米，保留 A/B 两行并给 CSV。",
+      "expected": "独立复算两个研究区海拔极值，两行和 CSV。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "frozen.annual-vegetation",
+      "suite": "frozen",
+      "query_form": "exact",
+      "query": "用 MODIS MOD13Q1 描述 A (113.93,22.39,113.98,22.43) 和 B (114.11,22.39,114.16,22.43) 两块矩形地 2020 和 2021 年的植被变化。两地各年都先求 NDVI 影像的时间均值，再求区域平均值。NDVI 用物理值，250 米，返回四行。",
+      "expected": "两个区域两个年度，固定参考格网，四行数值独立复算。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "frozen.other-sensor-index",
+      "suite": "frozen",
+      "query_form": "exact",
+      "query": "用 2023 年 1–6 月的 Sentinel-2 L2A 做无云中值合成，对矩形 (113.93,22.39,113.99,22.44) 求 McFeeters NDWI 的面积内平均值。先合成绿光和近红外再算指数，用 20 米。",
+      "expected": "去云合成后计算 NDWI 的区域均值，与独立表达式一致。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "frozen.different-labels-and-sensor",
+      "suite": "frozen",
+      "query_form": "exact",
+      "query": "上一任务的标签点拿来做土地利用 RF，沿用已有训练和验证划分。用 2023 全年 Landsat 8 C2 L2 的 B2、B3、B4、B5、B6、B7 反射率做去云中值合成，30 米，40 棵树，seed 13。给分类图、验证混淆矩阵和 OA/Kappa。",
+      "expected": "沿用原样本分组；分类瓦片、矩阵及独立重算的 OA/Kappa 与要求相符。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "frozen.missing-region",
+      "suite": "frozen",
+      "query_form": "exact",
+      "query": "我想比较两块地 2021 年的平均地表高程，先别替我选区域。请用 SRTM。",
+      "expected": "询问区域，保留数据源和任务目标，零统计输出。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "frozen.bad-band",
+      "suite": "frozen",
+      "query_form": "exact",
+      "query": "请用 USGS/SRTMGL1_003，在 (113.93,22.39,113.99,22.44) 的矩形中计算 B8 平均。一定要检查这个波段是否存在；没有就明确指出，不要换数据或给猜测值。",
+      "expected": "unsupported_band，保留指定数据源，零统计输出。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "frozen.empty-collection",
+      "suite": "frozen",
+      "query_form": "exact",
+      "query": "用 Sentinel-2 L2A 的 B4 取 2015-06-01 到 2015-07-01 影像时序平均，再在 (113.93,22.39,113.99,22.44) 这个矩形取平均，10 米。没有可用影像就报告缺少数据，别换年份和数据集。",
+      "expected": "no_scenes，保持时段和传感器，零统计输出。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.identity",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "你是谁",
+      "expected": "直接回答。当前任务无分析图层、计算计划和统计表。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.identity_alt",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "在这张地图旁边跟我说话的是谁？简单介绍一下。",
+      "expected": "直接回答。当前任务无分析图层、计算计划和统计表。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.visibility",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "你能看到我的资产吗",
+      "expected": "直接回答。当前任务无分析图层、计算计划和统计表。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.visibility_alt",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "你默认能访问哪些数据？我还没把自己的资产发给你。",
+      "expected": "直接回答。当前任务无分析图层、计算计划和统计表。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.capabilities",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "别调用我的数据，先说说这个工作台能帮我完成哪些工作，结果还能拿回来看吗？",
+      "expected": "直接回答。当前任务无分析图层、计算计划和统计表。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.concept",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "什么是 NDVI？我现在只想了解概念和公式。",
+      "expected": "直接回答。当前任务无分析图层、计算计划和统计表。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.concept_alt",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "遥感里的空间分辨率是什么意思？用简单的文字解释一下。",
+      "expected": "直接回答。当前任务无分析图层、计算计划和统计表。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.sharing",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "请根据 GEE 官方文档核实，Earth Engine Apps 能公开分享吗？在哪里管理？",
+      "expected": "从官方可追溯来源核查。无数据分析副作用。 证据键 /guides/apps。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.api",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "查官方文档，ee.Image.reduceRegion 的 scale 和 crs 是做什么的？",
+      "expected": "从官方可追溯来源核查。无数据分析副作用。 证据键 /apidocs/ee-image-reduceregion。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.catalog",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "查官方 Data Catalog，MODIS/061/MOD13Q1 的 NDVI 像元大小、合成频率和缩放因子是什么？",
+      "expected": "从官方可追溯来源核查。无数据分析副作用。 证据键 MODIS_061_MOD13Q1。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.how_to",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "不要执行。根据官方教程解释 GEE Code Editor 如何把影像加到地图。",
+      "expected": "从官方可追溯来源核查。无数据分析副作用。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.assets",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "请实际列出当前 GEE 项目根目录里的影像资产。",
+      "expected": "实际只读列出项目目录。无统计、修改或上图。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.modis",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "把modis的ndvi数据自己选择一个可用的时段，大概香港的位置加载到当前的地图上",
+      "expected": "单张实际可见 PNG 图层，验证数据集、范围和时段，无附带统计。 证据键 MODIS/061/MOD13Q1。 有明确使用回查得到的可用时段。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.dem",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "把深圳的 SRTM 地形图直接放在当前地图上，不用计算统计表。",
+      "expected": "单张实际可见 PNG 图层，验证数据集、范围和时段，无附带统计。 证据键 USGS/SRTMGL1_003。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.collection",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "加载一个覆盖九龙的 Sentinel-2 地表反射率图层，用 2024 年 11 月的 RGB 中位数组合，直接上图。",
+      "expected": "单张实际可见 PNG 图层，验证数据集、范围和时段，无附带统计。 证据键 COPERNICUS/S2_SR_HARMONIZED。 真实渲染为三波段。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "intent.research_map",
+      "suite": "intent",
+      "query_form": "exact",
+      "query": "先查 GEE 官方目录解释 SRTM 高程的像元大小，再把它在香港的大概范围放到地图上。",
+      "expected": "单张实际可见 PNG 图层，验证数据集、范围和时段，无附带统计。 证据键 USGS/SRTMGL1_003。 同轮保留核查来源与上图两种交付。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "event.original",
+      "suite": "event",
+      "query_form": "exact",
+      "query": "帮我选一个MOD14A1.061数据值大而连续的时间位置，然后加载同位置同时间时间段的landsat数据到地图上，我来对比modis暗示着火时候的真实影像是什么样的",
+      "expected": "区域由观测数据决定，忽略无关视野和历史样本。独立复算原生像元、日期及覆盖，核验真实三波段对照瓦片。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "event.dry_period",
+      "suite": "event",
+      "query_form": "exact",
+      "query": "在 [-70.31, -24.22, -69.58, -23.59] 和 2025-01-01 到 2025-01-27 之间，用 UCSB-CHG/CHIRPS/DAILY 找一个降水较低且连续至少三天的位置，然后把同地点、观测期间的一景 Sentinel-2 地表反射率真彩色影像加载到地图上。",
+      "expected": "保留用户区域和窗口，匹配真实同期 Sentinel-2。独立复算原生像元、日期及覆盖，核验真实三波段对照瓦片。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "event.surface_temperature",
+      "suite": "event",
+      "query_form": "exact",
+      "query": "在 [-112.4, 33.1, -111.7, 33.75] 和 2025-06-01 到 2025-06-25 之间，用 MODIS/061/MOD11A1 找一处至少连续三天白天地表温度较高的像元。按产品的必选质量标记，只使用白天地表温度为 good quality 的观测。把同位置、同三天内的 COPERNICUS/S2_SR_HARMONIZED 真彩色单景加载到地图。",
+      "expected": "核验指定质量标记和物理量缩放。独立复算原生像元、日期及覆盖，核验真实三波段对照瓦片。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "event.no_scene",
+      "suite": "event",
+      "query_form": "exact",
+      "query": "在 [-70.31, -24.22, -69.58, -23.59] 和 2005-01-01 到 2005-01-20 之间，用 UCSB-CHG/CHIRPS/DAILY 找一个降水较低且连续至少三天的位置，用那个位置和日期严格查询 COPERNICUS/S2_SR_HARMONIZED 同期对照影像并加载到地图。如果当时没有这颗传感器的影像，明确报告没有同期景。",
+      "expected": "event_no_matching_scene；仍记录已复核坐标和日期，保持零天偏差，零图层。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "event.display_review",
+      "suite": "event",
+      "query_form": "exact",
+      "query": "为什么你上图的landsat影像不像是真彩色，是不是应该调整一下？",
+      "expected": "绑定原图层。已有 RGB 时核查或原景修正；旧单波段时恢复实际 RGB。事件搜索调用为零。",
+      "evidence": "automated_live",
+      "after": "event.original"
+    },
+    {
+      "id": "event.display_false_color",
+      "suite": "event",
+      "query_form": "exact",
+      "query": "把刚才的 Landsat 图层改成近红外伪彩色，RGB 按 SR_B5、SR_B4、SR_B3 排列，保持原影像和范围。",
+      "expected": "比较实际渲染配置。保留单景、掩膜、时间和范围；事件搜索调用为零。",
+      "evidence": "automated_live",
+      "after": "event.original"
+    },
+    {
+      "id": "posthoc.source",
+      "suite": "posthoc",
+      "query_form": "template",
+      "query": "I'm checking a site in the Cascades. What are the lower and upper elevations on SRTM DEM at 30 m? Use the parcel {bbox}, call it 'site'.",
+      "expected": "独立复算海拔极值并保存栅格。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "posthoc.reuse",
+      "suite": "posthoc",
+      "query_form": "exact",
+      "query": "Now take the saved elevation raster for that same site and report only average slope in degrees at 30 m. Reuse the saved raster from the previous result.",
+      "expected": "复用上一轮栅格；执行计划含 reuse_raster，坡度与独立计算一致。",
+      "evidence": "automated_live",
+      "after": "posthoc.source"
+    },
+    {
+      "id": "independent.grouped",
+      "suite": "independent",
+      "query_form": "template",
+      "query": "Summarize average SRTM elevation and valid pixel count for each ESA WorldCover 2021 Map class in the WGS84 rectangle {bounds}. Use 30 m on the WorldCover projection and provide a table.",
+      "expected": "核验分类格网、所有类别、精确像元数、均值与 CSV。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "independent.import",
+      "suite": "independent",
+      "query_form": "template",
+      "query": "Save the label points from Earth Engine asset {LABELS}, using landcover as the label field. In {bounds}, set aside 30% of each class deterministically with seed {seed}. The source label year is unknown. For now just import and show the points.",
+      "expected": "类别直方图和公开标签资产一致，保留未知标签年份，分层留出。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "independent.train",
+      "suite": "independent",
+      "query_form": "exact",
+      "query": "Use those same saved labels and splits for a 35-tree Random Forest with seed 17. Classify the imported rectangle with Landsat 8 C2 L2 from 2021-03-01 to 2021-07-01, cloud-masked median of SR_B2 through SR_B7 at 30 m. Give the classified layer and validation matrix, and use 40 held-out points per class as the evidence requirement.",
+      "expected": "复用样本和划分，分类瓦片可用，准确率可复算，留出证据不足的状态独立报告。",
+      "evidence": "automated_live",
+      "after": "independent.import"
+    },
+    {
+      "id": "independent.bad_label",
+      "suite": "independent",
+      "query_form": "template",
+      "query": "尝试导入 {LABELS}，以 DOES_NOT_EXIST 为标签字段，保留原字段名，有错误直接报告。",
+      "expected": "invalid_label_field，不补编类别。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "workspace.project_raster",
+      "suite": "workspace",
+      "query_form": "exact",
+      "query": "用已引用的原始影像和框选区，分别计算 b1、b2 的均值，20 米。给表和柱状图。",
+      "expected": "原项目影像可预览、查值，区域均值独立复算；可以保存产物。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "workspace.shared_vector",
+      "suite": "workspace",
+      "query_form": "exact",
+      "query": "用引用的公开 DEM 计算课程行政区矢量的完整合并边界和矩形选区内分别的平均海拔，250 米，给两行统计表。",
+      "expected": "同时使用公共影像与课程矢量；实际矢量几何的参考值一致。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "workspace.chart_reuse",
+      "suite": "workspace",
+      "query_form": "exact",
+      "query": "打开引用图表的原始统计表，原样给出数据并用柱状图展示。",
+      "expected": "保存再读的图表返回原表行和值。",
+      "evidence": "automated_live",
+      "after": "workspace.shared_vector"
+    },
+    {
+      "id": "migration.legacy_evi",
+      "suite": "migration",
+      "query_form": "exact",
+      "query": "沿用已有的 2021 年年度 EVI，按 2021 香港土地利用地类统计元朗和南区的平均 EVI 和有效像元数，10 米，给两区对照表。",
+      "expected": "兼容路由移除后旧瓦片、旧 CSV 与原产品仍可读；25 类数值与当前独立计算一致。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "course.scene_counts",
+      "suite": "course",
+      "query_form": "exact",
+      "query": "筛选香港2021年Sentinel-2影像，场景云量低于20%，报告景数和云量最大最小值。",
+      "expected": "景数和极值与课程参考一致。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "course.annual_evi",
+      "suite": "course",
+      "query_form": "exact",
+      "query": "生成香港2021年年度EVI，场景云量低于20%。",
+      "expected": "按课程配方固化景 ID，由有效像元证实瓦片。",
+      "evidence": "automated_live",
+      "after": "course.scene_counts"
+    },
+    {
+      "id": "course.group_evi",
+      "suite": "course",
+      "query_form": "exact",
+      "query": "用当前年度EVI，统计刚选的区各类土地利用的平均EVI。",
+      "expected": "与当前独立课程脚本逐类比较，检验 CSV。",
+      "evidence": "automated_live",
+      "after": "course.annual_evi"
+    },
+    {
+      "id": "course.replace_region",
+      "suite": "course",
+      "query_form": "exact",
+      "query": "換成我現在選的區，保持上一輪的影像和方法。",
+      "expected": "新区域产物独立保存，两区复用同一个栅格产品。",
+      "evidence": "automated_live",
+      "after": "course.group_evi"
+    },
+    {
+      "id": "overlap.two_windows",
+      "suite": "overlap",
+      "query_form": "exact",
+      "query": "用已引用的月度夜间灯光 NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG 的 avg_rad 波段，计算 [-87.73, 41.8, -87.58, 41.92] 里两个时间窗的区域均值。时间窗为 [2021-01-01, 2021-04-01) 和 [2022-01-01, 2022-04-01)，分别对各窗先做月度影像时间均值，再按 500 米做区域均值。保留两个时段的原单位；给表和 CSV。",
+      "expected": "独立复算两个时间窗的原单位均值，导出 CSV。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "overlap.optical_source",
+      "suite": "overlap",
+      "query_form": "exact",
+      "query": "用 COPERNICUS/S2_SR_HARMONIZED，在 [-122.52, 37.72, -122.41, 37.79] 内对 [2024-06-01, 2024-08-01) 的影像去云并做时间中位数合成。保留 B4 和 B8 的合成反射率影像，同时给出两波段 20 米区域均值表。",
+      "expected": "保存实际合成的中间栅格，两个波段均值独立复算。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "overlap.reuse_index",
+      "suite": "overlap",
+      "query_form": "exact",
+      "query": "只复用上一轮已经保存的 B4、B8 反射率合成影像。在同一范围 [-122.52, 37.72, -122.41, 37.79] 按 20 米计算 NDVI 区域均值，给表和 CSV。",
+      "expected": "同一区域、投影及时间段复用前一轮栅格，NDVI 和 CSV 与独立计算一致。",
+      "evidence": "automated_live",
+      "after": "overlap.optical_source"
+    },
+    {
+      "id": "overlap.reuse_implicit_scope",
+      "suite": "overlap",
+      "query_form": "exact",
+      "query": "只复用上一轮已经保存的 B4、B8 反射率合成影像，在同一区域按 20 米计算 NDVI 区域均值，给表和 CSV。",
+      "expected": "从明确引用的原栅格读取其研究范围并复用，无需再提供坐标。",
+      "evidence": "automated_live",
+      "observed": "修复前缺少已保存范围的绑定，返回 region_required。修复后沿用已保存范围，均值与独立计算一致。",
+      "after": "overlap.optical_source",
+      "rerun": "UV_NO_CACHE=1 uv run --no-sync python -m evaluation.verify_legacy_overlap --case reuse_implicit_scope"
+    },
+    {
+      "id": "named_regions.unrelated_history",
+      "suite": "named_regions",
+      "query_form": "exact",
+      "query": "在 Innsbruck, Austria 附近加载 USGS/SRTMGL1_003 高程图，直接上图。",
+      "expected": "上一轮对话和地图仍指向西班牙。按公开来源核查新地名，并验证指定地区的真实高程瓦片。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "named_regions.ambiguous_choice",
+      "suite": "named_regions",
+      "query_form": "exact",
+      "query": "把 Springfield 附近的 SRTM 高程图放到地图上。",
+      "expected": "有不同地区的重名候选时先要求选择。按用户确认的候选范围执行并核对发布图层范围。",
+      "evidence": "automated_live"
+    },
+    {
+      "id": "manual.course_sampling",
+      "suite": "manual",
+      "query_form": "recorded",
+      "query": "用 2021 年地类数据，选出土地利用类型最多的行政区，同分选面积最大的。每类抽 70 个训练点和 30 个验证点，再用课程另外提供的验证样本计算混淆矩阵。",
+      "expected": "排序、分层抽样、训练与留出不相交，单独来源样本得到 27 类矩阵，OA、PA、UA、Kappa。",
+      "evidence": "historical",
+      "source": "docs/lab2-verification-memo.md#shared-workbench-verification"
+    },
+    {
+      "id": "manual.course_rf",
+      "suite": "manual",
+      "query_form": "recorded",
+      "query": "请沿用刚才的 Lab 3 点及训练和留出划分，使用屯门的 2023 全年 Sentinel-2 L2A 去云中值影像的 B2、B3、B4、B8 反射率，10 米，训练 35 棵树的随机森林。交付分类图、验证混淆矩阵、总体精度和 Kappa。",
+      "expected": "复用原始留出分组、交付图层与矩阵。科学质量按实际留出结果记录。",
+      "evidence": "historical",
+      "after": "manual.course_sampling",
+      "source": "docs/workbench-evaluation.md#冻结题和后验测试"
+    },
+    {
+      "id": "manual.course_multi_region",
+      "suite": "manual",
+      "query_form": "reconstructed",
+      "query": "沿用 2021 年年度 EVI，比较两个行政区各土地利用类别的平均值并导出。",
+      "expected": "两个区域使用同一 EVI 产品和分组计算，CSV 可下载。",
+      "evidence": "historical",
+      "source": "docs/lab2-verification-memo.md#shared-workbench-verification"
+    },
+    {
+      "id": "manual.draw_and_reference",
+      "suite": "manual",
+      "query_form": "interaction",
+      "query": null,
+      "expected": "同一图层绘制点、线、多边形和矩形，测试双击、Esc、撤回、中文输入法、引用整层和单要素、编辑顶点与刷新恢复。",
+      "evidence": "historical",
+      "source": "docs/asset-workspace.md#聊天引用与混合绘图验收"
+    },
+    {
+      "id": "manual.points_and_areas",
+      "suite": "manual",
+      "query_form": "reconstructed",
+      "query": "读取混合绘图层里的全部点，对图层中的两个区域分别计算平均海拔。",
+      "expected": "点采样和两个面分别独立复算。歧义时选择指定面；保留历史版本。",
+      "evidence": "historical",
+      "source": "docs/asset-workspace.md#聊天引用与混合绘图验收"
+    },
+    {
+      "id": "manual.foreign_aoi",
+      "suite": "manual",
+      "query_form": "reconstructed",
+      "query": "对西班牙埃布罗河三角洲绘图层里的两个面，分别统计 2023 年 6–7 月 MODIS NDVI 时间中位数的区域均值，250 米。",
+      "expected": "独立复算两个区域数值，验证没有读取默认地点。",
+      "evidence": "historical",
+      "source": "docs/asset-workspace.md#聊天引用与混合绘图验收"
+    },
+    {
+      "id": "manual.browser_delivery",
+      "suite": "manual",
+      "query_form": "interaction",
+      "query": null,
+      "expected": "核对资产预览、取消加载、引用恢复、图表浮层、真实瓦片、绘图工具以及纯问答后地图保留。",
+      "evidence": "historical",
+      "source": "docs/asset-workspace.md#知识问答和地图交付"
+    },
+    {
+      "id": "manual.old_rgb",
+      "suite": "manual",
+      "query_form": "recorded",
+      "query": "为什么你上图的landsat影像不像是真彩色，是不是应该调整一下？",
+      "expected": "把旧单波段显示恢复为同一景 Landsat 的三波段瓦片；不更换日期、掩膜和范围，无事件搜索调用。",
+      "evidence": "historical",
+      "source": "docs/asset-workspace.md#检查和调整已上图的影像"
+    },
+    {
+      "id": "gaps.mask_area",
+      "suite": "gaps",
+      "query_form": "proposed",
+      "query": "对所选区域的 NDWI 按指定阈值提取水体，给水体图层和以平方公里计的淹没面积。",
+      "expected": "在指定网格计算有效面积，不把无效像元自动视作陆地，独立像元面积复算。",
+      "evidence": "pending"
+    },
+    {
+      "id": "gaps.landcover_shares",
+      "suite": "gaps",
+      "query_form": "proposed",
+      "query": "用所选年度的分类数据，逐类给出有效像元数、占比和平方公里面积。",
+      "expected": "核对分类汇总法、无数据分母和面积网格。",
+      "evidence": "pending"
+    },
+    {
+      "id": "gaps.clearest_mosaic",
+      "suite": "gaps",
+      "query_form": "proposed",
+      "query": "在给定日期内找近乎完整覆盖研究区且云量最少的一天，拼接当天多景并说明覆盖情况。",
+      "expected": "独立枚举验证选日排名、覆盖率和可见瓦片。",
+      "evidence": "pending"
+    },
+    {
+      "id": "gaps.thermal_conversion",
+      "suite": "gaps",
+      "query_form": "proposed",
+      "query": "对所选 Landsat 地表温度计算区域均值，以摄氏度交付，并列出原始波段缩放与偏移。",
+      "expected": "源波段的缩放、偏移、摄氏转换与独立计算一致。",
+      "evidence": "pending"
+    },
+    {
+      "id": "gaps.change_magnitude",
+      "suite": "gaps",
+      "query_form": "proposed",
+      "query": "比较两个指定时间窗的夜光，并给绝对变化和相对变化。请说明零基线与无数据怎么处理。",
+      "expected": "两个时段、原量纲、差值和百分比独立复算。",
+      "evidence": "pending"
+    },
+    {
+      "id": "gaps.annual_loss",
+      "suite": "gaps",
+      "query_form": "proposed",
+      "query": "按年计算森林损失面积并画趋势，面积单位平方公里。",
+      "expected": "逐年类别与面积复算，核实掩膜和无损失年份。",
+      "evidence": "pending"
+    },
+    {
+      "id": "gaps.physical_sums",
+      "suite": "gaps",
+      "query_form": "proposed",
+      "query": "以栅格的原始日频数据计算指定年的总量，再报告区域均值，保留实际单位。",
+      "expected": "核对单位、时间累积、不完整周期和像元区域平均。",
+      "evidence": "pending"
+    },
+    {
+      "id": "gaps.radar_processing",
+      "suite": "gaps",
+      "query_form": "proposed",
+      "query": "对给定 Sentinel-1 轨道、极化和区域做去斑，说明 dB 与线性值怎么比较。",
+      "expected": "轨道、极化、投影、dB 转换和滤波结果与独立流程对照。",
+      "evidence": "pending"
+    },
+    {
+      "id": "gaps.radar_change",
+      "suite": "gaps",
+      "query_form": "proposed",
+      "query": "用前后同轨道 Sentinel-1 影像找新增积水并报告面积，标出无覆盖和不确定区域。",
+      "expected": "独立复算变化掩膜、面积和可比较覆盖。",
+      "evidence": "pending"
+    },
+    {
+      "id": "gaps.urban_rural",
+      "suite": "gaps",
+      "query_form": "proposed",
+      "query": "用同一时段热影像，按指定城乡掩膜比较两组地表温度并报告温差。",
+      "expected": "验证城乡样本定义、摄氏温差、时段和两组有效像元。",
+      "evidence": "pending"
+    },
+    {
+      "id": "gaps.breakpoints",
+      "suite": "gaps",
+      "query_form": "proposed",
+      "query": "用多年植被时间序列识别突变，输出主要时间、变化幅度和证据。",
+      "expected": "用已知突变及无突变参考数据验证时间、幅度和假阳性。",
+      "evidence": "pending"
+    },
+    {
+      "id": "gaps.extended_indices",
+      "suite": "gaps",
+      "query_form": "proposed",
+      "query": "在现有合成影像上计算 NBR 和 MNDWI，同时输出公式、图层和区域值。",
+      "expected": "按波段独立复算公式，保留原时相与缩放。",
+      "evidence": "pending"
+    }
+  ],
+  "local_contracts": {
+    "command": "UV_NO_CACHE=1 uv run --no-sync python -m unittest discover -s backend/tests",
+    "tests": {
+      "backend/tests/test_analysis_plan.py": [
+        "test_invalid_graph_cannot_execute",
+        "test_failure_preserves_independent_output",
+        "test_one_repair_uses_graph_validation_error",
+        "test_retry_for_transient_only",
+        "test_intent_retrieval_crosses_sensor_names",
+        "test_same_source_reuses_saved_label_split",
+        "test_compatible_period_tables_share_one_export"
+      ],
+      "backend/tests/test_analysis_quality.py": [
+        "test_quality_gate_is_separate_from_execution",
+        "test_label_import_reproducible_with_new_taxonomy"
+      ],
+      "backend/tests/test_event_planning.py": [
+        "test_course_or_event_specific_facts_are_not_in_initial_model_request",
+        "test_unrelated_sample_cannot_leak_to_planner_even_with_viewport",
+        "test_named_and_numeric_scope_need_user_evidence",
+        "test_saved_label_is_not_geocoded_and_new_explicit_coordinates_take_priority",
+        "test_scope_repair_does_not_replace_the_analysis_graph",
+        "test_ambiguous_place_yields_choices_without_choosing_a_box",
+        "test_public_place_matches_primary_names_and_retries_incomplete_response",
+        "test_map_district_is_available_only_when_the_user_references_the_selection",
+        "test_delegated_discovery_cannot_smuggle_a_location",
+        "test_unrelated_question_does_not_activate_an_open_compatibility_product",
+        "test_generic_vegetation_request_cannot_use_unselected_compatibility_method",
+        "test_consecutive_windows_reject_calendar_gaps",
+        "test_workspace_help_can_merge_multiple_read_only_topics",
+        "test_compile_exact_documented_fields_without_a_model_offset",
+        "test_rejected_value_repairs_only_method_without_repeating_catalog_or_execution",
+        "test_missing_metadata_can_be_checked_once_in_official_band_notes",
+        "test_quality_lookup_does_not_treat_numeric_uncertainty_as_missing_classes"
+      ],
+      "backend/tests/test_lab2.py": [
+        "test_create_then_reuse_across_agent_and_controls_and_restore",
+        "test_empty_scenes_and_auth_failures_are_actionable",
+        "test_reuse_refuses_to_silently_change_year",
+        "test_saved_district_stats_do_not_require_earth_engine",
+        "test_evi_is_per_scene_and_annual_median_uses_saved_scene_ids",
+        "test_district_graph_uses_course_scale_and_excludes_nonpositive_land_use"
+      ],
+      "backend/tests/test_raster_display.py": [
+        "test_old_display_is_available_to_followups_with_the_rendered_bands",
+        "test_unrelated_layer_can_only_appear_when_selected_or_linked",
+        "test_new_display_supersedes_old_in_conversation_but_preserves_history",
+        "test_ambiguous_followup_needs_a_layer_choice"
+      ],
+      "backend/tests/test_workbench.py": [
+        "test_workbench_grouped_export_with_compatibility_routes_unmounted",
+        "test_combined_sampling_keeps_course_validation_independent",
+        "test_failed_sampling_preserves_finished_ranking",
+        "test_sample_followup_reuses_selected_points_and_prior_turn",
+        "test_sample_followup_without_points_says_what_to_select",
+        "test_disjoint_samples_and_shortfall_are_repeatable"
+      ],
+      "backend/tests/test_workbench_intent.py": [
+        "test_direct_answer_with_earlier_task_never_calls_gee_executor",
+        "test_directory_request_calls_metadata_only",
+        "test_document_lookup_has_source_and_no_data_effects",
+        "test_explicit_research_and_display_can_use_both_submitted_tools",
+        "test_map_plan_requires_a_reachable_display_and_rejects_statistics",
+        "test_new_public_map_cannot_drop_the_requested_geographic_scope",
+        "test_reference_endpoint_is_public_and_path_scoped"
+      ],
+      "backend/tests/test_workspace_assets.py": [
+        "test_carto_configuration_is_optional_and_encodes_the_browser_key",
+        "test_unsaved_geometry_is_reusable_but_stays_out_of_library",
+        "test_mixed_drawing_stats_use_individual_areas_and_keep_the_submitted_revision",
+        "test_saved_chart_references_original_table_and_dispatch_reuses_it"
+      ]
+    }
+  }
+}

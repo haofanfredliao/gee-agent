@@ -1,0 +1,137 @@
+"""Regressions for graph validation, recovery, and reusable analysis inputs."""
+
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import ee
+from pydantic import ValidationError
+
+from backend.app.agents import workbench
+from backend.app.core.errors import WorkflowError
+from backend.app.models.analysis_plan import AnalysisPlan, RasterArtifact, RasterPartRecord
+from backend.app.models.workbench import PointsArtifact, WorkbenchRequest
+from evaluation.legacy_recipe_ranking import retrieve_recipes
+from backend.app.services import analysis_engine as engine
+from backend.app.services.workbench_store import WorkbenchStore
+
+
+def parse(*steps):
+    return AnalysisPlan.model_validate({"regions": [{"name": "R", "bbox": [-1, 47, -0.99, 47.01]}], "steps": steps})
+
+
+def stats(node, raster):
+    return {"id": node, "op": "stats", "raster": raster, "bands": ["elevation"], "metrics": ["mean"], "scale": 30}
+
+
+def elevation(node, band="elevation"):
+    return {"id": node, "op": "raster", "dataset": "srtm", "bands": [band]}
+
+
+class AnalysisPlanTest(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.store = WorkbenchStore(Path(temporary.name) / "analysis.sqlite3")
+
+    def test_invalid_graph_cannot_execute(self):
+        with self.assertRaisesRegex(ValidationError, "must reference an earlier raster"):
+            parse(stats("summary", "unavailable"), elevation("elevation"))
+        with self.assertRaisesRegex(ValidationError, "Duplicate step"):
+            parse(elevation("a"), stats("a", "a"))
+        with self.assertRaisesRegex(ValidationError, "must reference an earlier raster"):
+            parse({"id": "p", "op": "points"}, stats("summary", "p"))
+
+    def test_failure_preserves_independent_output(self):
+        plan = parse(elevation("wrong", "B8"), elevation("valid"), stats("blocked", "wrong"), stats("result", "valid"))
+        run = workbench.new_run(WorkbenchRequest(message="Two independent operations in [-1, 47, -0.99, 47.01]"), self.store)
+        valid_raster = engine.Raster("USGS/SRTMGL1_003", ("elevation",), tuple(plan.regions), (), None)
+        record = RasterArtifact(id="valid", title="Elevation", dataset=valid_raster.dataset, bands=["elevation"],
+                                regions=plan.regions, parts=[RasterPartRecord(label="Static", image={})], projection={})
+        table = engine.TableData("Result", ["value"], [[25]], ["SRTM"])
+
+        def raster(step, regions):
+            if step.id == "wrong":
+                raise WorkflowError("unsupported_band", "Band not available")
+            return valid_raster
+
+        with (patch.object(workbench, "choose_tool", return_value=("execute_analysis_plan", plan, 40)),
+              patch.object(engine, "initialize_gee"), patch.object(engine, "_raster", side_effect=raster),
+              patch.object(engine, "_record", return_value=record),
+              patch.object(engine, "_statistics", return_value=table) as reduce):
+            workbench.execute_run(run, self.store)
+        self.assertEqual(run.status, "failed")
+        self.assertEqual(run.error_code, "unsupported_band")
+        self.assertEqual(run.tables[0].rows, [[25]])
+        self.assertEqual(self.store.get_raster(run.id, "valid"), record)
+        self.assertEqual(reduce.call_args.args[0].id, "result")
+
+    def test_one_repair_uses_graph_validation_error(self):
+        plan = parse(elevation("elev"), stats("summary", "elev"))
+        run = workbench.new_run(WorkbenchRequest(message="Mean elevation in [-1, 47, -0.99, 47.01]"), self.store)
+        invalid = WorkflowError("plan_invalid", "summary.raster refers to an unknown raster")
+        invalid.total_tokens = 15
+        with (patch.object(workbench, "choose_tool",
+                           side_effect=[invalid, ("execute_analysis_plan", plan, 40)]) as choose,
+              patch.object(engine, "execute_plan", return_value="complete") as execute):
+            workbench.execute_run(run, self.store)
+        self.assertEqual(run.status, "complete")
+        self.assertEqual(run.model_calls, 2)
+        self.assertEqual(run.total_tokens, 55)
+        self.assertIn("summary.raster", choose.call_args.args[4]["previous_plan_errors"])
+        execute.assert_called_once()
+
+    def test_retry_for_transient_only(self):
+        class HttpCause(Exception):
+            def __init__(self, status):
+                self.resp = type("Response", (), {"status": status})()
+
+        transient = ee.EEException("Too many requests")
+        transient.__context__ = HttpCause(429)
+        denied = ee.EEException("Permission denied")
+        denied.__context__ = HttpCause(403)
+        with patch.object(engine, "sleep"):
+            with patch.object(engine, "_raster", side_effect=[transient, "usable"]) as run:
+                self.assertEqual(engine._retry_transient(run), "usable")
+                self.assertEqual(run.call_count, 2)
+            with patch.object(engine, "_raster", side_effect=denied) as run:
+                with self.assertRaises(WorkflowError) as exc:
+                    engine._retry_transient(run)
+                self.assertEqual(exc.exception.code, "gee_access_denied")
+                run.assert_called_once()
+
+    def test_intent_retrieval_crosses_sensor_names(self):
+        recipes = retrieve_recipes("用 Sentinel-2 给两个区域分别做五年植被变化时序")
+        self.assertEqual(recipes[0].source, "10_modis_ndvi_time_series_summary.txt")
+        recipes = retrieve_recipes("卫星波段已经提好了，用留出点算混淆矩阵和分类精度")
+        self.assertEqual(recipes[0].source, "few_shot_validation_error_matrix.txt")
+
+    def test_same_source_reuses_saved_label_split(self):
+        saved = workbench.new_run(WorkbenchRequest(message="Import an asset"), self.store)
+        self.store.save_points(PointsArtifact(id=saved.id, label_source="demo/points", label_field="cover",
+                                              data={"features": [{"properties": {"split": "training"}}]}))
+        current = workbench.new_run(WorkbenchRequest(message="Use those points", parent_run_id=saved.id), self.store)
+        args = parse({"id": "labels", "op": "import_points", "asset_id": "demo/points", "label_field": "cover", "seed": 87})
+        with patch.object(engine, "initialize_gee"), patch.object(engine, "import_labels") as load:
+            engine.execute_plan(workbench.RunContext(current, self.store), args, saved, saved, None)
+        load.assert_not_called()
+        self.assertEqual(current.sample_run_id, saved.id)
+        self.assertEqual(current.steps[0].title, engine.TITLES["points"])
+
+    def test_compatible_period_tables_share_one_export(self):
+        run = workbench.new_run(WorkbenchRequest(message="Two annual values"), self.store)
+        ctx = workbench.RunContext(run, self.store)
+        merged = {}
+        key = ("test", "NDVI", "mean")
+        for start, end in [("2021-01-01", "2022-01-01"), ("2020-01-01", "2021-01-01")]:
+            date_label = engine._table_period(f"{start} / {end}")
+            engine._store_table(ctx, engine.TableData("区域统计", ["区域", "时段", "波段", "mean"],
+                                                     [["A", date_label, "NDVI", 0.4]], [start], key), merged)
+        self.assertEqual(len(run.tables), 1)
+        self.assertEqual([row[1] for row in run.tables[0].rows], ["2020", "2021"])
+        self.assertEqual(set(run.tables[0].sources), {"2021-01-01", "2020-01-01"})
+
+
+if __name__ == "__main__":
+    unittest.main()

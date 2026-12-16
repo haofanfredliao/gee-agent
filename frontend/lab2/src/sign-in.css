@@ -1,0 +1,192 @@
+body:has(.sign-in) {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.sign-in {
+  --hero-center: 41dvh;
+  --logo-size: min(78vw, 36dvh, 290px);
+  --card-gap: clamp(8px, 1.65dvh, 16px);
+  --logo-x: 50%;
+  --logo-y: var(--hero-center);
+  --reveal-time: 500ms;
+  --reveal-ease: cubic-bezier(.22, 1, .36, 1);
+  position: relative;
+  isolation: isolate;
+  height: 100dvh;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse at 50% 8%, #e4f3ef 0%, transparent 64%),
+    linear-gradient(155deg, #fafdfe 12%, #f3f9f8 63%, #edf5f3);
+}
+
+.sign-in-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.sign-in-motion-defs,
+.sign-in-petal-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.sign-in-petal-layer {
+  --edge-feather: conic-gradient(from var(--sector-start) at var(--logo-x) var(--logo-y),
+    transparent 0deg, black var(--sector-feather) var(--sector-solid-end), transparent var(--sector-width));
+}
+
+.sign-in-petal-layer.is-underlay {
+  /* Keep the full resting silhouette opaque during the last frames of the return. */
+  --core-mask: radial-gradient(circle at var(--logo-x) var(--logo-y),
+    black calc(var(--logo-size) * .47), transparent calc(var(--logo-size) * .62));
+  -webkit-mask-image: var(--edge-feather), var(--core-mask);
+  mask-image: var(--edge-feather), var(--core-mask);
+}
+
+.sign-in-petal-layer[data-path-mode="css"] .sign-in-shape { d: var(--petal-shape); }
+
+.sign-in-shape {
+  transform: var(--petal-fold);
+  transform-box: view-box;
+  transform-origin: var(--logo-x) var(--logo-y);
+  transition: d var(--reveal-time) var(--reveal-ease), transform var(--reveal-time) var(--reveal-ease),
+    opacity var(--reveal-time) var(--reveal-ease);
+}
+
+.sign-in-petal-shadow { filter: drop-shadow(0 1px 1.2px #163c533b); }
+.sign-in-petal-layer.is-underlay .sign-in-petal-shadow { opacity: 0; filter: none; }
+
+.sign-in-photo {
+  opacity: 0;
+  transition: opacity 1000ms ease-in-out;
+}
+
+.sign-in-photo.is-visible { opacity: 1; }
+
+.sign-in-petal-color,
+.sign-in-petal-tint {
+  transition: opacity var(--reveal-time) var(--reveal-ease);
+}
+.sign-in-petal-tint { opacity: 0; }
+.sign-in-petal-layer.is-open.has-photo .sign-in-petal-color { opacity: 0; }
+.sign-in-petal-layer.is-open.has-photo .sign-in-petal-tint { opacity: 1; }
+
+.sign-in-mark {
+  position: absolute;
+  z-index: 2;
+  top: var(--hero-center);
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: var(--logo-size);
+  aspect-ratio: 1;
+}
+
+.sign-in-mark svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.sign-in-petal { cursor: pointer; }
+.sign-in-petal:focus { outline: none; }
+.sign-in-petal:focus-visible:not([data-pointer-focus]) {
+  stroke: #163c53;
+  stroke-width: 1.6;
+  vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 2px #fff);
+}
+
+@media (any-hover: none) {
+  .sign-in-petal {
+    transform: var(--touch-fold);
+    transform-box: view-box;
+    transform-origin: center;
+    transition: transform var(--reveal-time) var(--reveal-ease);
+  }
+}
+
+.sign-in-card {
+  position: absolute;
+  top: calc(var(--hero-center) + var(--logo-size) / 2 + var(--card-gap));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10;
+  display: grid;
+  gap: 8px;
+  width: min(calc(100% - 32px), 408px);
+  max-height: calc(100dvh - var(--hero-center) - var(--logo-size) / 2 - var(--card-gap) - 25px);
+  padding: clamp(13px, 2.5dvh, 23px) clamp(18px, 5vw, 29px);
+  overflow: auto;
+  text-align: center;
+  color: #163c53;
+  background: rgba(255, 255, 255, .78);
+  border: 1px solid #ffffffba;
+  border-radius: 23px;
+  box-shadow: 0 18px 58px #193f4d24, 0 2px 8px #193f4d13;
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+
+.sign-in-card h1 {
+  font-size: clamp(21px, 5.5vw, 27px);
+  font-weight: 700;
+  letter-spacing: -.025em;
+}
+
+.sign-in-card p { color: #364e5b; font-size: 13px; }
+.sign-in-card .error { color: #783a25; }
+
+.sign-in-action {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 46px;
+  margin-top: 6px;
+  padding: 9px 30px;
+  color: #fff;
+  background: #163c53;
+  border: 1px solid #163c53;
+  border-radius: 11px;
+  text-decoration: none;
+  font-weight: 650;
+}
+
+.sign-in-action:hover { background: #20546b; }
+.sign-in-action:focus-visible,
+.sign-in-credit:focus-visible { outline: 2px solid #0f4c81; }
+
+.sign-in-action span {
+  position: absolute;
+  right: 14px;
+  font-size: 16px;
+}
+
+.sign-in-credit {
+  position: absolute;
+  right: max(12px, env(safe-area-inset-right));
+  bottom: max(8px, env(safe-area-inset-bottom));
+  z-index: 10;
+  padding: 3px 8px;
+  color: #163c53;
+  background: #fffffff0;
+  border-radius: 5px;
+  font-size: 10px;
+  text-decoration: none;
+}
+
+@media (max-height: 460px) {
+  .sign-in { --logo-size: min(72vw, 29dvh, 148px); }
+  .sign-in-card { gap: 6px; padding-block: 12px; }
+  .sign-in-card h1 { font-size: 20px; }
+  .sign-in-action { margin-top: 2px; min-height: 40px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sign-in-petal, .sign-in-shape, .sign-in-photo, .sign-in-petal-color, .sign-in-petal-tint { transition: none; }
+}

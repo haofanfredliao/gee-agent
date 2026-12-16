@@ -9,8 +9,13 @@ from __future__ import annotations
 
 import json
 import os
+from functools import lru_cache
+from http.client import IncompleteRead
+from threading import Lock
+from time import monotonic, sleep
 from typing import Any, Dict, List, Tuple
 from urllib.parse import urlencode
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 try:
@@ -20,6 +25,8 @@ except ImportError:  # pragma: no cover - optional dependency
 
 
 NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
+_public_search_lock = Lock()
+_next_public_search = 0.0
 
 
 def osm_user_agent() -> str:
@@ -35,6 +42,9 @@ def nominatim_search(
     *,
     polygon_geojson: bool = False,
     limit: int = 10,
+    endpoint: str = NOMINATIM_SEARCH_URL,
+    timeout: float = 30,
+    include_names: bool = False,
 ) -> List[Dict[str, Any]]:
     """Search Nominatim and return raw JSON results.
 
@@ -56,15 +66,22 @@ def nominatim_search(
     }
     if polygon_geojson:
         params["polygon_geojson"] = "1"
+    if include_names:
+        params["namedetails"] = "1"
 
     req = Request(
-        NOMINATIM_SEARCH_URL + "?" + urlencode(params),
+        endpoint + "?" + urlencode(params),
         headers={
             "User-Agent": osm_user_agent(),
             "Accept": "application/json",
         },
     )
-    with urlopen(req, timeout=30) as resp:
+    if endpoint.rstrip("/") == NOMINATIM_SEARCH_URL:
+        global _next_public_search
+        with _public_search_lock:
+            sleep(max(0.0, _next_public_search - monotonic()))
+            _next_public_search = monotonic() + 1.05
+    with urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -176,3 +193,62 @@ def geocode_place_name(place_name: str) -> Tuple[float, float, List[float]]:
         return resolved
 
     return (22.3193, 114.1694, [114.0, 22.2, 114.4, 22.5])
+
+
+def resolve_map_place(place_name: str) -> Tuple[float, float, List[float]] | None:
+    """Resolve a named place without silently substituting another location."""
+    return (_fallback_places().get(place_name.strip().casefold())
+            or _geocode_with_nominatim(place_name) or _geocode_with_google(place_name))
+
+
+@lru_cache(maxsize=256)
+def _search_map_locations(query: str, endpoint: str, _window: int) -> tuple[tuple[str, tuple[float, ...]], ...]:
+    """Use the configured OSM-compatible endpoint for end-user place lookups."""
+    for attempt in range(2):
+        try:
+            results = nominatim_search(query, limit=10, endpoint=endpoint, timeout=6, include_names=True)
+            break
+        except HTTPError as exc:
+            if attempt or exc.code not in {502, 503, 504}:
+                raise
+        except (IncompleteRead, TimeoutError, URLError):
+            if attempt:
+                raise
+        if endpoint.rstrip("/") != NOMINATIM_SEARCH_URL:
+            sleep(.4)
+    choices = []
+    pattern = query.replace("，", ",").split(",", 1)[0].strip().casefold()
+    for item in results:
+        try:
+            bounds = tuple(_bbox_from_nominatim(item, float(item["lon"]), float(item["lat"])))
+            label = item["display_name"]
+            rank = int(item["place_rank"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        names = [item.get("name") or label.split(",", 1)[0], *(
+            value for key, value in (item.get("namedetails") or {}).items() if key.startswith("name:")
+        )]
+        exact = any(pattern == name.strip().casefold() for name in names)
+        choices.append((label, bounds, rank, exact))
+    exact = [item for item in choices if item[3]]
+    # A named area can contain a station or address carrying the same primary name.
+    # Keep candidates in different places so the user can disambiguate them.
+    matches = exact or choices
+    selected = {}
+    for label, bounds, rank, _ in matches:
+        west, south, east, north = bounds
+        if exact and rank >= 26 and any(
+            other_rank < 26 and w <= west <= east <= e and s <= south <= north <= n
+            for _, (w, s, e, n), other_rank, _ in matches
+        ):
+            continue
+        selected.setdefault(bounds, label)
+    return tuple((label, bounds) for bounds, label in selected.items())[:3]
+
+
+def search_map_locations(place: str) -> list[tuple[str, tuple[float, ...], str]]:
+    endpoint = os.getenv("WORKBENCH_PLACE_SEARCH_URL", NOMINATIM_SEARCH_URL).strip()
+    if not endpoint:
+        return []
+    return [(label, bounds, "© OpenStreetMap contributors")
+            for label, bounds in _search_map_locations(place.strip(), endpoint, int(monotonic() // 86400))]

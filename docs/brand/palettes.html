@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>品牌配色</title>
+<style>
+  :root {
+    color-scheme: light;
+    color: #163c53;
+    background: #f4f7f7;
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
+  }
+  body { margin: 0; }
+  main { max-width: 1160px; margin: auto; padding: clamp(20px, 5vw, 60px); }
+  header { display: flex; align-items: center; gap: 16px; margin-bottom: 28px; }
+  header img { width: 56px; height: 56px; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(24px, 4vw, 34px); }
+  h2 { font-size: 19px; }
+  header p { color: #425960; }
+  code { font-family: ui-monospace, Menlo, monospace; }
+  .choices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+  article {
+    background: white;
+    border: 1px solid #d8e2e4;
+    border-radius: 16px;
+    padding: 16px;
+  }
+  .mark { display: block; width: min(100%, 190px); aspect-ratio: 1; margin: 0 auto 8px; }
+  h2 a { color: inherit; text-decoration-color: #96aeb7; text-underline-offset: 4px; }
+  ul { display: grid; gap: 10px; list-style: none; margin: 16px 0 4px; padding: 0; }
+  li { display: flex; align-items: center; gap: 7px; font-size: 12px; color: #425960; }
+  li code { margin-left: auto; }
+  .swatch {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 auto;
+    border-radius: 50%;
+    background: var(--swatch);
+    box-shadow: inset 0 0 0 1px #163c5326;
+  }
+  .size-previews { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+  .size-preview { text-align: center; color: #425960; font-size: 11px; }
+  .size-samples {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 4px;
+    border: 1px solid #d8e2e4;
+    border-radius: 8px;
+  }
+  .size-preview-dark .size-samples { background: #131b24; border-color: #131b24; }
+  .texture-link { margin-top: 12px; font-size: 12px; }
+  .texture-link a { color: #163c53; text-underline-offset: 3px; }
+  @media (max-width: 1000px) { .choices { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 730px) { .choices { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 465px) { .choices { grid-template-columns: minmax(0, 1fr); } }
+</style>
+<main>
+  <header>
+    <img src="logo-reversed.svg" alt="白色简化标">
+    <div>
+      <h1>品牌配色</h1>
+      <p>品牌主色参考 · 深海蓝 <code>#163C53</code></p>
+    </div>
+  </header>
+  <div class="choices">
+    <article>
+      <img class="mark" src="logo-primary-earth-bright.svg" alt="五种高亮地球色组成的花瓣标志">
+      <h2><a href="logo-primary-earth-bright.svg">地球色 · 明亮版</a></h2>
+      <ul>
+        <li><span class="swatch" style="--swatch:linear-gradient(135deg,#0F4C81,#3970A2)"></span>海洋 <code>#0F4C81</code></li>
+        <li><span class="swatch" style="--swatch:linear-gradient(135deg,#1E9E63,#48B47E)"></span>植被 <code>#1E9E63</code></li>
+        <li><span class="swatch" style="--swatch:linear-gradient(135deg,#E09F3E,#EBB863)"></span>沙漠 <code>#E09F3E</code></li>
+        <li><span class="swatch" style="--swatch:linear-gradient(135deg,#6C7A89,#8896A8)"></span>城市 <code>#6C7A89</code></li>
+        <li><span class="swatch" style="--swatch:linear-gradient(135deg,#6AD4F5,#93E4FA)"></span>冰川 <code>#6AD4F5</code></li>
+      </ul>
+      <div class="size-previews">
+        <div class="size-preview">
+          <div class="size-samples">
+            <img src="logo-primary-earth-bright.svg" width="16" height="16" alt="">
+            <img src="logo-primary-earth-bright.svg" width="24" height="24" alt="">
+            <img src="logo-primary-earth-bright.svg" width="32" height="32" alt="">
+          </div>
+          <p>浅底 · 16–32 px</p>
+        </div>
+        <div class="size-preview size-preview-dark">
+          <div class="size-samples">
+            <img src="logo-primary-earth-bright.svg" width="16" height="16" alt="">
+            <img src="logo-primary-earth-bright.svg" width="24" height="24" alt="">
+            <img src="logo-primary-earth-bright.svg" width="32" height="32" alt="">
+          </div>
+          <p>深底 · 16–32 px</p>
+        </div>
+      </div>
+      <p class="texture-link"><a href="logo-primary-earth-textured-preview.png">大图纹理预览 · 1024 px</a></p>
+    </article>
+    <article>
+      <img class="mark" src="logo-primary-earth.svg" alt="五片花瓣分别使用海洋、植被、沙漠、城市和冰川的代表色">
+      <h2><a href="logo-primary-earth.svg">地球色</a></h2>
+      <ul>
+        <li><span class="swatch" style="--swatch:#163C53"></span>海洋 <code>#163C53</code></li>
+        <li><span class="swatch" style="--swatch:#398658"></span>植被 <code>#398658</code></li>
+        <li><span class="swatch" style="--swatch:#C48A49"></span>沙漠 <code>#C48A49</code></li>
+        <li><span class="swatch" style="--swatch:#67677B"></span>城市 <code>#67677B</code></li>
+        <li><span class="swatch" style="--swatch:#8AC4D8"></span>冰川 <code>#8AC4D8</code></li>
+      </ul>
+    </article>
+    <article>
+      <img class="mark" src="logo-primary-stepped.svg" alt="五片纯色花瓣从潮汐青逐瓣过渡到深海蓝">
+      <h2><a href="logo-primary-stepped.svg">海岸 · 逐瓣过渡</a></h2>
+      <ul>
+        <li><span class="swatch" style="--swatch:#197679"></span>潮汐青 <code>#197679</code></li>
+        <li><span class="swatch" style="--swatch:#186870"></span>第二瓣 <code>#186870</code></li>
+        <li><span class="swatch" style="--swatch:#185966"></span>第三瓣 <code>#185966</code></li>
+        <li><span class="swatch" style="--swatch:#174B5D"></span>第四瓣 <code>#174B5D</code></li>
+        <li><span class="swatch" style="--swatch:#163C53"></span>深海蓝 <code>#163C53</code></li>
+      </ul>
+    </article>
+    <article>
+      <img class="mark" src="logo-primary-gradient.svg" alt="深海蓝到潮汐青渐变的标志">
+      <h2><a href="logo-primary-gradient.svg">海岸 · 瓣内渐变</a></h2>
+      <ul>
+        <li><span class="swatch" style="--swatch:#163C53"></span>深海蓝 <code>#163C53</code></li>
+        <li><span class="swatch" style="--swatch:#197679"></span>潮汐青 <code>#197679</code></li>
+      </ul>
+    </article>
+    <article>
+      <img class="mark" src="logo-primary.svg" alt="海岸配色的标志">
+      <h2><a href="logo-primary.svg">海岸</a></h2>
+      <ul>
+        <li><span class="swatch" style="--swatch:#163C53"></span>深海蓝 <code>#163C53</code></li>
+        <li><span class="swatch" style="--swatch:#197679"></span>潮汐青 <code>#197679</code></li>
+        <li><span class="swatch" style="--swatch:#DDB775"></span>砂金 <code>#DDB775</code></li>
+        <li><span class="swatch" style="--swatch:#E9C68D"></span>浅砂 <code>#E9C68D</code></li>
+      </ul>
+    </article>
+    <article>
+      <img class="mark" src="logo-primary-forest.svg" alt="山林配色的标志">
+      <h2><a href="logo-primary-forest.svg">山林</a></h2>
+      <ul>
+        <li><span class="swatch" style="--swatch:#163C53"></span>深海蓝 <code>#163C53</code></li>
+        <li><span class="swatch" style="--swatch:#34674E"></span>松针绿 <code>#34674E</code></li>
+        <li><span class="swatch" style="--swatch:#A7B674"></span>苔绿 <code>#A7B674</code></li>
+        <li><span class="swatch" style="--swatch:#CCD6A7"></span>浅苔 <code>#CCD6A7</code></li>
+      </ul>
+    </article>
+    <article>
+      <img class="mark" src="logo-primary-estuary.svg" alt="河谷配色的标志">
+      <h2><a href="logo-primary-estuary.svg">河谷</a></h2>
+      <ul>
+        <li><span class="swatch" style="--swatch:#163C53"></span>深海蓝 <code>#163C53</code></li>
+        <li><span class="swatch" style="--swatch:#A55343"></span>陶土红 <code>#A55343</code></li>
+        <li><span class="swatch" style="--swatch:#D89963"></span>赭砂 <code>#D89963</code></li>
+        <li><span class="swatch" style="--swatch:#F0BC8C"></span>浅岩 <code>#F0BC8C</code></li>
+      </ul>
+    </article>
+    <article>
+      <img class="mark" src="logo-primary-glacier.svg" alt="冰川配色的标志">
+      <h2><a href="logo-primary-glacier.svg">冰川</a></h2>
+      <ul>
+        <li><span class="swatch" style="--swatch:#163C53"></span>深海蓝 <code>#163C53</code></li>
+        <li><span class="swatch" style="--swatch:#397C9B"></span>冰川蓝 <code>#397C9B</code></li>
+        <li><span class="swatch" style="--swatch:#82B8CA"></span>融水蓝 <code>#82B8CA</code></li>
+        <li><span class="swatch" style="--swatch:#B9DCE4"></span>浅冰 <code>#B9DCE4</code></li>
+      </ul>
+    </article>
+  </div>
+</main>
+</html>

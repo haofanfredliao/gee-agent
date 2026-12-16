@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="-128 -128 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">五瓣编织标志 · 明亮地球色</title>
+  <defs>
+    <path id="petal" d="M -39.28 -52.13
+      C -33 -69 -20 -90.9 0 -91
+      C 18.1 -90.9 32.8 -74.5 37.44 -53.46
+      C 40.9 -37.6 36.2 -24.3 25.6 -12.2
+      C 15.4 -18 12.4 -29.7 0.5 -39.9
+      C -10 -48.9 -24.6 -53.5 -39.28 -52.13 Z"/>
+    <linearGradient id="ocean" gradientUnits="userSpaceOnUse" x1="0" y1="-91" x2="19" y2="-19">
+      <stop offset=".12" stop-color="#0F4C81"/>
+      <stop offset="1" stop-color="#3970A2"/>
+    </linearGradient>
+    <linearGradient id="vegetation" gradientUnits="userSpaceOnUse" x1="0" y1="-91" x2="19" y2="-19">
+      <stop offset=".12" stop-color="#1E9E63"/>
+      <stop offset="1" stop-color="#48B47E"/>
+    </linearGradient>
+    <linearGradient id="desert" gradientUnits="userSpaceOnUse" x1="0" y1="-91" x2="19" y2="-19">
+      <stop offset=".12" stop-color="#E09F3E"/>
+      <stop offset="1" stop-color="#EBB863"/>
+    </linearGradient>
+    <linearGradient id="city" gradientUnits="userSpaceOnUse" x1="0" y1="-91" x2="19" y2="-19">
+      <stop offset=".12" stop-color="#6C7A89"/>
+      <stop offset="1" stop-color="#8896A8"/>
+    </linearGradient>
+    <linearGradient id="glacier" gradientUnits="userSpaceOnUse" x1="0" y1="-91" x2="19" y2="-19">
+      <stop offset=".12" stop-color="#6AD4F5"/>
+      <stop offset="1" stop-color="#93E4FA"/>
+    </linearGradient>
+  </defs>
+
+  <use href="#petal" xlink:href="#petal" fill="url(#ocean)"/>
+  <use href="#petal" xlink:href="#petal" fill="url(#vegetation)" transform="rotate(72)"/>
+  <use href="#petal" xlink:href="#petal" fill="url(#desert)" transform="rotate(144)"/>
+  <use href="#petal" xlink:href="#petal" fill="url(#city)" transform="rotate(216)"/>
+  <use href="#petal" xlink:href="#petal" fill="url(#glacier)" transform="rotate(288)"/>
+</svg>

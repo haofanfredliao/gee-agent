@@ -1,0 +1,65 @@
+steps:
+  - id: build-workbench
+    name: gcr.io/cloud-builders/docker
+    args: [build, -t, '${_IMAGE}', .]
+
+  - id: smoke-test-workbench
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        image='${_IMAGE}'
+        test_key="$$(docker run --rm --entrypoint python "$$image" -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+        container="$$(docker run -d --network none \
+          -e PORT=8080 \
+          -e WORKBENCH_GOOGLE_CLIENT_ID=smoke-test \
+          -e WORKBENCH_GOOGLE_CLIENT_SECRET=smoke-test \
+          -e WORKBENCH_GOOGLE_REDIRECT_URI=http://localhost:8080/api/auth/google/callback \
+          -e WORKBENCH_TOKEN_KEY="$$test_key" "$$image")"
+        trap 'docker logs "$$container"; docker rm -f "$$container" >/dev/null' EXIT
+        docker exec -i "$$container" python - <<'PY'
+        import json
+        import re
+        import time
+        from urllib.error import HTTPError, URLError
+        from urllib.parse import urljoin
+        from urllib.request import urlopen
+
+        base = "http://127.0.0.1:8080"
+        for attempt in range(30):
+            try:
+                with urlopen(base + "/health", timeout=1) as response:
+                    assert json.load(response) == {"status": "ok"}
+                break
+            except URLError:
+                if attempt == 29:
+                    raise
+                time.sleep(1)
+
+        workbench = base + "/workbench/"
+        with urlopen(workbench, timeout=3) as response:
+            page = response.read()
+        script = re.search(rb'<script[^>]+src="([^"]+\.js)"', page)
+        assert script, "Workbench entry script missing"
+        with urlopen(urljoin(workbench, script[1].decode()), timeout=3) as response:
+            assert response.read(1), "Workbench entry script is empty"
+
+        with urlopen(base + "/api/auth/session", timeout=3) as response:
+            assert json.load(response) == {"enabled": True, "account": None}
+        for path, status in (("/api/workbench/workspace", 401), ("/sandbox/run", 404)):
+            try:
+                urlopen(base + path, timeout=3)
+            except HTTPError as error:
+                assert error.code == status, (path, error.code)
+            else:
+                raise AssertionError(f"Unexpected public endpoint: {path}")
+        print("Workbench health, React bundle and authentication checks passed.")
+        PY
+
+images: ['${_IMAGE}']
+options:
+  logging: CLOUD_LOGGING_ONLY
+substitutions:
+  _IMAGE: ''
+timeout: 900s
