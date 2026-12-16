@@ -6,8 +6,10 @@ import io
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 
 from backend.app.agents.workbench import execute_run, new_run
-from backend.app.api.workbench_io import run_remote, run_tile
+from backend.app.api.workbench_io import run_remote
+from backend.app.api.workbench_tiles import fetch_png, tile_response
 from backend.app.core.errors import WorkflowError
+from backend.app.core.tile_timing import tile_stage
 from backend.app.models.workbench import RasterOutputRef, RunSummary, WorkbenchRequest, WorkbenchRun
 from backend.app.services import lab2, layer_styles
 from backend.app.services.analysis_engine import tile_fetcher
@@ -101,17 +103,18 @@ async def raster_tile(request: Request, run_id: str, artifact_id: str, z: int, x
                       store: WorkbenchStore = Depends(workbench_store)):
     if not (0 <= z <= 18 and 0 <= x < 2**z and 0 <= y < 2**z):
         raise HTTPException(404, "Tile outside supported view")
-    data = await run_tile(request, _raster_tile, run_id, artifact_id, z, x, y, display, store)
-    return Response(data, media_type="image/png", headers={"Cache-Control": "private, max-age=300"})
+    return await tile_response(request, store, display, _raster_tile, run_id, artifact_id, z, x, y, display, store,
+                               kind="analysis", zoom=z)
 
 
 def _raster_tile(run_id, artifact_id, z, x, y, display, store):
     try:
-        fetcher = (layer_styles.tile_fetcher(store, f"/api/workbench/runs/{run_id}/rasters/{artifact_id}", display)
-                   if display else tile_fetcher(store, run_id, artifact_id))
+        with tile_stage("map_ref"):
+            fetcher = (layer_styles.tile_fetcher(store, f"/api/workbench/runs/{run_id}/rasters/{artifact_id}", display)
+                       if display else tile_fetcher(store, run_id, artifact_id))
         if scope_key():
             initialize_gee()
-        return fetcher.fetch_tile(x, y, z)
+        return fetch_png(fetcher, x, y, z)
     except WorkflowError as exc:
         raise HTTPException(exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
 
@@ -134,8 +137,11 @@ async def evi_tile(request: Request, product_id: str, z: int, x: int, y: int,
                    store: WorkbenchStore = Depends(workbench_store)):
     if not (0 <= z <= 18 and 0 <= x < 2**z and 0 <= y < 2**z):
         raise HTTPException(404, "Tile outside supported view")
-    data = await run_tile(request, lambda: _evi_fetcher(store, product_id).fetch_tile(x, y, z))
-    return Response(data, media_type="image/png", headers={"Cache-Control": "private, max-age=600"})
+    def fetch():
+        with tile_stage("map_ref"):
+            fetcher = _evi_fetcher(store, product_id)
+        return fetch_png(fetcher, x, y, z)
+    return await tile_response(request, store, None, fetch, kind="evi", zoom=z)
 
 
 @router.get("/runs/{run_id}/tables/{table_id}.csv")

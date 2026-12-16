@@ -8,9 +8,11 @@ from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 
 from backend.app.api.routes_workbench import workbench_store
-from backend.app.api.workbench_io import run_remote, run_tile
+from backend.app.api.workbench_io import run_remote
+from backend.app.api.workbench_tiles import fetch_png, tile_response
 from backend.app.services.earth_engine import current_project
 from backend.app.core.errors import WorkflowError
+from backend.app.core.tile_timing import tile_stage
 from backend.app.models.workspace_assets import AssetEdit, AssetId, GeeId, Inspection, NewAsset
 from backend.app.services import layer_styles, workspace_assets as assets
 from backend.app.services.workbench_store import WorkbenchStore
@@ -109,17 +111,16 @@ async def tile(request: Request, asset_id: AssetId, z: int, x: int, y: int,
                store: WorkbenchStore = Depends(workbench_store)):
     if not (0 <= z <= 18 and 0 <= x < 2**z and 0 <= y < 2**z):
         raise HTTPException(404, "Tile outside supported view")
-    data = await run_tile(request, _tile, asset_id, z, x, y, display, store)
-    return Response(data, media_type="image/png", headers={"Cache-Control": "private, max-age=300"})
+    return await tile_response(request, store, display, _tile, asset_id, z, x, y, display, store, kind="asset", zoom=z)
 
 
 def _tile(asset_id, z, x, y, display, store):
     assets.asset_get(store, asset_id)
-    def fetch():
+    assets.initialize_gee()
+    with tile_stage("map_ref"):
         fetcher = (layer_styles.tile_fetcher(store, layer_styles.asset_url(asset_id), display)
                    if display else assets.tiles(store, asset_id))
-        return fetcher.fetch_tile(x, y, z)
-    return assets.gee_read(fetch)
+    return fetch_png(fetcher, x, y, z)
 
 
 @router.post("/assets/{asset_id}/inspect")

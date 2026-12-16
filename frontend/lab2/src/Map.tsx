@@ -1,7 +1,7 @@
 import {useEffect, useRef} from 'react';
 import L from 'leaflet';
 import {AnalysisTiles} from './AnalysisTiles';
-import type {AnalysisSource, Bbox, DrawingLayer, GeometryInput, MapLayer, Position} from './api';
+import {ApiError, type AnalysisSource, type Bbox, type DrawingLayer, type GeometryInput, type MapLayer, type Position} from './api';
 import type {VectorStyle} from './VectorBasemap';
 import {drawingColor} from './drawings';
 import '@geoman-io/leaflet-geoman-free';
@@ -45,6 +45,8 @@ interface Props {
   onDraw: (shape: GeometryInput) => void;
   onViewport: (bounds: Bbox) => void;
   onTileError: (message: string) => void;
+  onAnalysisNotice: (message: string) => void;
+  onTileAuthError?: (error: ApiError) => void;
   onBasemapFallback: () => void;
 }
 
@@ -108,7 +110,7 @@ function pointIcon(color: string) {
     html: `<span class="drawing-point-dot" style="--point-color:${color}"></span>`});
 }
 
-type Overlay = {data: MapLayer; layer: L.Layer; ready?: boolean; previous?: L.GridLayer};
+type Overlay = {data: MapLayer; layer: L.Layer; ready?: boolean; previous?: L.GridLayer; notice?: string};
 
 export function WorkspaceMap(props: Props) {
   const host = useRef<HTMLDivElement>(null);
@@ -339,7 +341,22 @@ export function WorkspaceMap(props: Props) {
 
   useEffect(() => {
     const view = map.current;
+    if (!view || !props.focus) return;
+    view.invalidateSize({pan: false});
+    const wide = view.getSize().x > 820;
+    const layout = host.current?.parentElement;
+    const width = (selector: string) => wide ? layout?.querySelector(selector)?.getBoundingClientRect().width ?? 0 : 0;
+    view.fitBounds(boundsOf(props.focus.bounds), {maxZoom: 15, animate: false,
+      paddingTopLeft: [width('.asset-pane') + 30, 80],
+      paddingBottomRight: [width('.agent-pane') + 35, 55],
+    });
+  }, [props.focus, props.layoutRevision]);
+
+  useEffect(() => {
+    const view = map.current;
     if (!view) return;
+    const report = () => events.current.onAnalysisNotice([...overlays.current.values()]
+      .reverse().find(entry => entry.notice)?.notice ?? '');
     const active = props.layers.filter(item => item.visible);
     for (const [id, old] of overlays.current) {
       const current = active.find(item => item.id === id);
@@ -359,8 +376,19 @@ export function WorkspaceMap(props: Props) {
       }
       let layer: L.Layer | undefined;
       if (item.tile) {
-        const tile = new AnalysisTiles(item.tile, {pane: 'analysis', maxZoom: 18, opacity: .83,
-          zIndex: (index + 1) * 2, attribution: 'Google Earth Engine'});
+        const bounds = item.bounds && item.bounds.every(Number.isFinite) &&
+          item.bounds[2] > item.bounds[0] && item.bounds[2] - item.bounds[0] < 180 && item.bounds[3] > item.bounds[1]
+          ? boundsOf(item.bounds) : undefined;
+        const tile = new AnalysisTiles(item.tile, {pane: 'analysis', maxZoom: 18, opacity: .83, bounds,
+          keepBuffer: 0, updateWhenIdle: true, zIndex: (index + 1) * 2, attribution: 'Google Earth Engine'}, failures => {
+          if (overlays.current.get(item.id) !== entry) return;
+          const auth = failures.find(error => error instanceof ApiError && (error.status === 401 || error.status === 403));
+          const firstAuthFailure = auth instanceof ApiError && !entry.notice?.includes('权限');
+          entry.notice = auth ? `${item.title} 的访问权限需要核对。请检查 Earth Engine 连接或资产权限。`
+            : failures.length ? `${item.title} 有 ${failures.length} 张瓦片暂未加载。移动或缩放地图后可重新加载。` : '';
+          if (firstAuthFailure) events.current.onTileAuthError?.(auth);
+          report();
+        });
         const previous = old?.ready && old.layer instanceof L.GridLayer ? old.layer : old?.previous;
         if (old && old.layer !== previous) old.layer.remove();
         previous?.setZIndex((index + 1) * 2 - 1);
@@ -370,7 +398,6 @@ export function WorkspaceMap(props: Props) {
           entry.previous?.remove();
           entry.previous = undefined;
         });
-        tile.on('tileerror', () => events.current.onTileError(`${item.title} 的部分瓦片暂未加载。`));
         overlays.current.set(item.id, entry);
         tile.addTo(view);
         return;
@@ -405,6 +432,7 @@ export function WorkspaceMap(props: Props) {
         overlays.current.set(item.id, {data: item, layer});
       }
     });
+    report();
   }, [props.layers]);
 
   useEffect(() => {
@@ -412,19 +440,6 @@ export function WorkspaceMap(props: Props) {
     const layer = shapeLayer(props.draft).addTo(map.current);
     return () => { layer.remove(); };
   }, [props.draft]);
-
-  useEffect(() => {
-    const view = map.current;
-    if (!view || !props.focus) return;
-    view.invalidateSize({pan: false});
-    const wide = view.getSize().x > 820;
-    const layout = host.current?.parentElement;
-    const width = (selector: string) => wide ? layout?.querySelector(selector)?.getBoundingClientRect().width ?? 0 : 0;
-    view.fitBounds(boundsOf(props.focus.bounds), {maxZoom: 15,
-      paddingTopLeft: [width('.asset-pane') + 30, 80],
-      paddingBottomRight: [width('.agent-pane') + 35, 55],
-    });
-  }, [props.focus, props.layoutRevision]);
 
   return <div ref={host} className={`map map-${props.mode}${props.base === 'dark' ? ' map-dark-basemap' : ''}`} aria-label="交互地图" tabIndex={0} />;
 }

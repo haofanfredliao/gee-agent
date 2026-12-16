@@ -5,10 +5,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
-from functools import lru_cache
 from math import isfinite
-from pathlib import Path
-from time import monotonic, sleep
+from time import sleep
 from typing import TYPE_CHECKING
 
 import ee
@@ -26,9 +24,10 @@ from backend.app.models.workbench import ClassificationQuality, ClassSupport, Po
 from backend.app.services import lab2, region_resolution, workspace_assets as assets
 from backend.app.services.analysis_quality import assess_quality
 from backend.app.services.annual_evi import DISTRICT_ASSET, LAND_USE_ASSET, RECIPE, _annual_image
-from backend.app.services.earth_engine import initialize_gee, submit_with_earth_context
+from backend.app.services.earth_engine import current_project, initialize_gee, submit_with_earth_context
 from backend.app.services.grouped_raster import grouped_mean_counts, rows_from_groups
 from backend.app.services.label_points import import_labels
+from backend.app.services.read_cache import ReadCache
 from backend.app.services.workbench_store import WorkbenchStore
 
 if TYPE_CHECKING:
@@ -642,9 +641,11 @@ def map_metadata(raster: Raster, bounds) -> dict:
             "bounds": bounds, "visualization": visual}
 
 
-@lru_cache(maxsize=24)
-def _tile_fetcher(path: Path, run_id: str, artifact_id: str, window: int):
-    artifact = WorkbenchStore(path).get_raster(run_id, artifact_id)
+_map_handles = ReadCache(ttl=1200, max_entries=24)
+
+
+def _tile_fetcher(store: WorkbenchStore, run_id: str, artifact_id: str):
+    artifact = store.get_raster(run_id, artifact_id)
     if not artifact or artifact.visualization is None:
         raise WorkflowError("layer_not_found", "未找到对应的分析图层。", 404)
     initialize_gee()
@@ -652,7 +653,8 @@ def _tile_fetcher(path: Path, run_id: str, artifact_id: str, window: int):
 
 
 def tile_fetcher(store: WorkbenchStore, run_id: str, artifact_id: str):
-    return _tile_fetcher(store.path, run_id, artifact_id, int(monotonic() // 1200))
+    return _map_handles.read((store.path, current_project(), run_id, artifact_id),
+                             lambda: _tile_fetcher(store, run_id, artifact_id))
 
 
 def _retry_transient(operation):

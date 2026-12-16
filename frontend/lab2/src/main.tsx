@@ -87,6 +87,7 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   const [evidence, setEvidence] = useState<MapLayer[]>([]);
   const mapLayers = useMemo(() => [...layers, ...evidence], [layers, evidence]);
   const [mapNotice, setMapNotice] = useState('');
+  const [analysisNotice, setAnalysisNotice] = useState('');
   const [inspecting, setInspecting] = useState(false);
   const [inspection, setInspection] = useState<Inspection | null>(null);
   const [refs, setRefs] = useState<ComposerReference[]>(savedDraft?.refs ?? []);
@@ -656,7 +657,7 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   const selectedDrawing = drawings.find(item => item.id === activeLayer);
   const feature = selectedDrawing?.features.find(item => item.id === selectedFeature);
   const drawingMode = mode in shapeNames;
-  const showMapHint = drawingMode || mode === 'inspect' || Boolean(feature) || Boolean(mapNotice);
+  const showMapHint = drawingMode || mode === 'inspect' || Boolean(feature) || Boolean(mapNotice || analysisNotice);
   return <main className="app">
     <header className="topbar">
       <div className="project"><BrandMark /><div>
@@ -681,6 +682,7 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
         layoutRevision={layoutRevision} activeLayer={activeLayer}
         onFeature={selectMapFeature} onPick={pickGeometry} onEdit={editDrawingGeometry} onExit={() => mapMode('navigate')}
         onClick={mapInspect} onDraw={draw} onViewport={bounds => {viewport.current = bounds;}} onTileError={setMapNotice}
+        onAnalysisNotice={setAnalysisNotice} onTileAuthError={identity?.onAuthError}
         onBasemapFallback={() => {setBasemapFallback(true); setMapNotice('所选底图暂不可用，已切换到 OSM 街道。');}} />
       {assetOpen && <AssetPanel request={api} assets={assets} layers={layers} selectedLayer={activeLayer} selected={selected}
         projectPages={projectPages.current} styleProfiles={styleProfiles.current}
@@ -729,7 +731,9 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
       </details>
       {showMapHint && <div className="inspector surface" aria-label="地图检查器">
         <header className="pane-head"><h2>{mode === 'inspect' ? '地图检查器' : drawingMode ? `绘制到 ${target?.title ?? '草图'}` : feature?.name ?? '地图'}</h2>
-          <button className="icon" aria-label="关闭地图提示" onClick={() => {mapMode('navigate'); setSelectedFeature(''); setMapNotice('');}}>×</button></header>
+          <button className="icon" aria-label="关闭地图提示" onClick={() => {
+            mapMode('navigate'); setSelectedFeature(''); setMapNotice(''); setAnalysisNotice('');
+          }}>×</button></header>
         <div className="pad">
           {mode === 'rectangle' && <p className="small">点击两个对角。Esc 取消当前草稿。</p>}
           {mode === 'point' && <p className="small">点击地图添加点位。Esc 退出。</p>}
@@ -742,6 +746,7 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
           </div>}
           {mode === 'inspect' && !inspection && !inspecting && <p className="small">点击地图，读取选中图层的值。</p>}
           {mapNotice && <p className="warning small" role="status">{mapNotice}</p>}
+          {analysisNotice && <p className="warning small" role="status">{analysisNotice}</p>}
           {inspecting && <p className="small" role="status">正在读取点位…</p>}
           {inspection && <><strong>{inspection.title}</strong><p className="small muted">{inspection.lon.toFixed(5)}, {inspection.lat.toFixed(5)}
               {inspection.scale ? ` · ${Number(inspection.scale.toPrecision(4))} m` : ''}</p>

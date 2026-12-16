@@ -12,6 +12,7 @@ from google.oauth2.credentials import Credentials
 
 from backend.app.core.config import GEE_PROJECT_ID
 from backend.app.core.errors import WorkflowError
+from backend.app.core.tile_timing import tile_stage
 
 _initialization_lock = Lock()
 
@@ -80,7 +81,8 @@ def initialize_gee() -> None:
         raise WorkflowError("gee_project_missing", "Configure GEE_PROJECT_ID in .env.", 503)
     if ee.data.is_initialized():
         return
-    credentials = Credentials(access.token()) if access else "persistent"
-    with _initialization_lock:
-        if not ee.data.is_initialized():
-            ee.Initialize(credentials=credentials, project=project)
+    with tile_stage("gee_init"):
+        credentials = Credentials(access.token()) if access else "persistent"
+        with _initialization_lock:
+            if not ee.data.is_initialized():
+                ee.Initialize(credentials=credentials, project=project)

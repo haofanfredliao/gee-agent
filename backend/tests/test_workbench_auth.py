@@ -258,6 +258,64 @@ class HostedWorkbenchTest(TestCase):
 
 
 class SlowMapTest(IsolatedAsyncioTestCase):
+    async def test_tiles_share_successes_only_inside_the_same_workspace_and_display(self):
+        with TemporaryDirectory() as directory:
+            store = AccountStore(GoogleConfig("fixture", "fixture", ORIGIN + CALLBACK, Fernet(Fernet.generate_key())),
+                                 Path(directory))
+            app = create_app(accounts=store)
+            session = store.login({"sub": "tile-reader"}, None)
+            account = store.account(session)
+            primary = store.connect_project(account["id"], "project-alpha", "Alpha", True)
+            secondary = store.connect_project(account["id"], "project-bravo", "Bravo", True)
+            tile = "/runs/demo/rasters/demo/tiles/6/1/0.png"
+            path = f"/api/workbench/w/{primary.id}" + tile
+            started, release = Event(), Event()
+            responses = []
+
+            def fetch(*_args):
+                started.set()
+                if not release.wait(3):
+                    raise AssertionError("The test did not release the tile")
+                return b"\x89PNG\r\n\x1a\n" + current_project().encode()
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN,
+                                         cookies={SESSION_COOKIE: session}) as client:
+                async def collect():
+                    responses.append(await client.get(path))
+
+                with patch("backend.app.api.routes_workbench._raster_tile", side_effect=fetch) as upstream:
+                    async with anyio.create_task_group() as tasks:
+                        tasks.start_soon(collect)
+                        try:
+                            with anyio.fail_after(2):
+                                while not started.is_set():
+                                    await anyio.sleep(.01)
+                            tasks.start_soon(collect)
+                            await anyio.sleep(.05)
+                        finally:
+                            release.set()
+                    self.assertTrue(all(response.status_code == 200 for response in responses))
+                    self.assertEqual({response.headers["X-Tile-Cache"] for response in responses}, {"miss", "shared"})
+                    self.assertEqual(upstream.call_count, 1)
+
+                    cached = await client.get(path)
+                    self.assertEqual(cached.headers["X-Tile-Cache"], "hit")
+                    self.assertIn("tile_total;dur=", cached.headers["Server-Timing"])
+                    self.assertEqual(cached.headers["Cache-Control"], "private, no-store")
+                    styled = await client.get(path, params={"display": "f" * 32})
+                    self.assertEqual(styled.headers["X-Tile-Cache"], "miss")
+                    other = await client.get(f"/api/workbench/w/{secondary.id}" + tile)
+                    self.assertTrue(other.content.endswith(b"project-bravo"))
+                    self.assertEqual(upstream.call_count, 3)
+
+                    with patch.object(upstream, "side_effect", None), patch.object(upstream, "return_value", b"invalid"):
+                        invalid = path.replace("/1/", "/2/")
+                        self.assertEqual((await client.get(invalid)).status_code, 502)
+                        self.assertEqual((await client.get(invalid)).status_code, 502)
+                    self.assertEqual(upstream.call_count, 5)
+                    client.cookies.clear()
+                    self.assertEqual((await client.get(path)).status_code, 401)
+
     async def test_pending_tiles_leave_logout_and_workbench_requests_available(self):
         with TemporaryDirectory() as directory:
             store = AccountStore(GoogleConfig("fixture", "fixture", ORIGIN + CALLBACK, Fernet(Fernet.generate_key())),
@@ -275,7 +333,7 @@ class SlowMapTest(IsolatedAsyncioTestCase):
                     started.add(x)
                 if not release.wait(5):
                     raise AssertionError("Timed out waiting for the workspace controls")
-                return b"tile"
+                return b"\x89PNG\r\n\x1a\ntile"
 
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN,
                                          cookies={SESSION_COOKIE: session}, headers={"Origin": ORIGIN}) as client:
