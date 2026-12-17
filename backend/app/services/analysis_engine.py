@@ -159,6 +159,32 @@ def _bands(names: list[str], available: tuple[str, ...], dataset: Dataset) -> tu
     return tuple(resolved)
 
 
+_INDEX_INPUTS = {"NDVI": ("nir", "red"), "NDWI": ("green", "nir"), "EVI": ("nir", "red", "blue"),
+                 "slope": ("elevation",)}
+
+
+def complete_derived_inputs(plan: AnalysisPlan) -> AnalysisPlan:
+    """Include the bands needed by an explicit index operation on a fresh source."""
+    steps = {step.id: step for step in plan.steps}
+    for step in plan.steps:
+        if not isinstance(step, TransformStep):
+            continue
+        source = steps[step.raster]
+        while isinstance(source, TransformStep):
+            source = steps[source.raster]
+        if not isinstance(source, RasterStep) or not (dataset := DATASET_LOOKUP.get(source.dataset.casefold())):
+            continue
+        required = (step.index,) if step.index in dataset.bands else _INDEX_INPUTS[step.index]
+        try:
+            original = _bands(source.bands, dataset.bands, dataset)
+            bands = _bands([*source.bands, *required], dataset.bands, dataset)
+        except WorkflowError:
+            continue  # Preserve the existing error for unsupported selections or sensors.
+        if original != bands and len(bands) <= 10:
+            steps[source.id] = source.model_copy(update={"bands": list(bands)})
+    return plan.model_copy(update={"steps": list(steps.values())})
+
+
 def _geometry(region: Region, store=None) -> ee.Geometry:
     if region.asset:
         return assets.asset_geometry(assets.asset_get(store, region.asset), region.feature)
@@ -368,11 +394,10 @@ def _transform(args: TransformStep, raster: Raster) -> Raster:
     dataset = _raster_profile(raster)
     method = f"派生 {args.index}"
     if args.index == "slope":
-        _bands(["elevation"], raster.bands, dataset)
+        _bands(list(_INDEX_INPUTS[args.index]), raster.bands, dataset)
         parts = [(label, image.addBands(ee.Terrain.slope(image.select("elevation")))) for label, image in raster.parts]
     else:
-        required = {"NDVI": ["nir", "red"], "NDWI": ["green", "nir"], "EVI": ["nir", "red", "blue"]}[args.index]
-        bands = _bands(required, raster.bands, dataset)
+        bands = _bands(list(_INDEX_INPUTS[args.index]), raster.bands, dataset)
         if args.index != "EVI":
             method += "（掩膜负反射率及零分母）"
         parts = []

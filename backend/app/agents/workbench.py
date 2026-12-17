@@ -150,6 +150,8 @@ asked to read asset entries. Use answer_direct for stable concepts. Check Earth 
 facts with research_gee, including method API references for how-to questions. Guide keys include {gee_knowledge.GUIDES}.
 Use research_and_show_map when both research and displaying a dataset are explicitly requested.
 Use show_map for display alone. A map deliverable must contain show_raster, not an arbitrary statistics table.
+Use show_raster when the user asks for map display. Prepared rasters already remain available as artifacts
+when the user asks to keep or reuse them. A map render takes one band or three RGB bands.
 When a user requests both a map and a computed chart or table, use one execute_analysis_plan with both
 deliverables. Separate imagery used for display from time-series analysis when their bands or periods differ.
 A temporal curve requires multiple observations. When an intra-year trend has no requested cadence, use
@@ -670,6 +672,8 @@ def _authorize_region(region: Region, run: WorkbenchRun, *, previous=None, named
 
 
 def _authorize_plan(plan: AnalysisPlan, run: WorkbenchRun, *, store=None, current_sample=None, raster_run=None) -> AnalysisPlan:
+    if any(step.op == "show_raster" and len(step.bands) == 2 for step in plan.steps):
+        raise WorkflowError("plan_invalid", "show_raster requires one band or three RGB bands. Omit show_raster if the user only asked to keep the raster.")
     if plan.viewport_quote and plan.viewport_quote.casefold() not in run.message.casefold():
         raise WorkflowError("region_required", "请明确是否按当前地图视野来限定分析范围。")
     if isinstance(plan, MapPlan) and not (plan.regions or plan.viewport_quote) and any(
@@ -684,8 +688,9 @@ def _authorize_plan(plan: AnalysisPlan, run: WorkbenchRun, *, store=None, curren
     named_boundary = connected and any(isinstance(step, GroupStatsStep) for step in plan.steps) and not re.search(
         r"附近|周边|周邊|大概|\b(?:near|around|approximate)\b", run.message, re.I,
     )
-    return plan.model_copy(update={"regions": [_authorize_region(region, run, previous=previous,
-                                                                 named_boundary=named_boundary) for region in plan.regions]})
+    authorized = plan.model_copy(update={"regions": [_authorize_region(region, run, previous=previous,
+                                                                         named_boundary=named_boundary) for region in plan.regions]})
+    return analysis_engine.complete_derived_inputs(authorized)
 
 
 EVENT_METHOD_SYSTEM = (
