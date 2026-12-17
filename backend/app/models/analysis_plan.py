@@ -66,13 +66,19 @@ class RasterStep(Step):
     start: date | None = None
     end: date | None = Field(default=None, description="Exclusive end date")
     date_policy: Literal["recent_available"] | None = Field(default=None, description="Use only when the user delegates choosing an available period")
+    lookback_months: int | None = Field(default=None, ge=1, le=72,
+        description="Use for relative ranges: number of complete calendar months before the current month. Leave start/end/date_policy empty.")
     reducer: Literal["mean", "median"] = "median"
-    period: Literal["single", "yearly"] = "single"
+    period: Literal["single", "monthly", "yearly"] = "single"
 
     @model_validator(mode="after")
     def validate_dates(self):
         if self.date_policy and (self.start or self.end or self.period != "single"):
             raise ValueError("Automatic periods use one available window without explicit dates")
+        if self.lookback_months and (self.start or self.end or self.date_policy):
+            raise ValueError("Choose explicit dates, lookback_months, or date_policy, without combining them")
+        if self.period == "monthly" and not (self.start or self.lookback_months):
+            raise ValueError("Monthly periods need explicit dates or lookback_months")
         if bool(self.start) != bool(self.end):
             raise ValueError("Provide both start and end dates or neither")
         if self.start and (not self.start < self.end or (self.end - self.start).days > 366 * 6):
@@ -255,6 +261,8 @@ class AnalysisPlan(AnalysisInput):
             outputs[step.id] = OUTPUT_KIND[step.op]
         if not any(step.op in {"stats", "group_stats", "classify", "assess", "annual_evi", "import_points", "asset_table", "read_point", "sample_raster_points", "show_raster"} for step in self.steps):
             raise ValueError("Include an explicit output, such as show_raster for a map or stats for a table")
+        if self.chart and not any(step.op in {"stats", "group_stats", "asset_table", "assess", "sample_raster_points"} for step in self.steps):
+            raise ValueError("A chart needs a table-producing step, such as stats")
         return self
 
 

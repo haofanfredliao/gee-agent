@@ -184,11 +184,27 @@ def _union(regions: tuple[Region, ...], store=None) -> ee.Geometry | None:
     return None
 
 
-def _periods(args: RasterStep) -> list[tuple[str, date, date]]:
+def _month_start(month: int) -> date:
+    year, offset = divmod(month, 12)
+    return date(year, offset + 1, 1)
+
+
+def _month_number(day: date) -> int:
+    return day.year * 12 + day.month - 1
+
+
+def _periods(args: RasterStep, today: date | None = None) -> list[tuple[str, date, date]]:
+    start, end = args.start, args.end
+    if args.lookback_months:
+        current = _month_number(today or datetime.now(timezone.utc).date())
+        start, end = _month_start(current - args.lookback_months), _month_start(current)
     if args.period == "single":
-        return [(f"{args.start} / {args.end}", args.start, args.end)]
-    return [(str(year), max(args.start, date(year, 1, 1)), min(args.end, date(year + 1, 1, 1)))
-            for year in range(args.start.year, args.end.year + 1) if date(year, 1, 1) < args.end]
+        return [(f"{start} / {end}", start, end)]
+    if args.period == "monthly":
+        return [(f"{_month_start(month):%Y-%m}", max(start, _month_start(month)), min(end, _month_start(month + 1)))
+                for month in range(_month_number(start), _month_number(end - timedelta(days=1)) + 1)]
+    return [(str(year), max(start, date(year, 1, 1)), min(end, date(year + 1, 1, 1)))
+            for year in range(start.year, end.year + 1) if date(year, 1, 1) < end]
 
 
 def _prepared(image: ee.Image, dataset: Dataset, bands: tuple[str, ...]) -> ee.Image:
@@ -233,7 +249,7 @@ def _raster(args: RasterStep, regions: tuple[Region, ...], store=None) -> Raster
         if not tiles.size().getInfo():
             raise WorkflowError("no_scenes", f"{dataset.id} 未覆盖指定区域。")
         return Raster(dataset.id, bands, regions, (("静态", tiles.mosaic()),), ee.Image(tiles.first()).select([0]).projection())
-    if not args.start and not args.date_policy:
+    if not (args.start or args.date_policy or args.lookback_months):
         raise WorkflowError("dates_required", f"请为 {dataset.id} 指定开始和结束日期。")
     if not regions:
         raise WorkflowError("region_required", "请提供分析区域，或指定带区域的样本任务。")
@@ -257,21 +273,26 @@ def _raster(args: RasterStep, regions: tuple[Region, ...], store=None) -> Raster
     windows = [(label, collection.filterDate(start.isoformat(), end.isoformat())) for label, start, end in periods]
     counts = ee.Dictionary({label: window.size() for label, window in windows}).getInfo()
     missing = [label for label, count in counts.items() if not count]
-    if missing:
+    if missing and (args.period != "monthly" or len(missing) == len(windows)):
         raise WorkflowError("no_scenes", f"{dataset.id} 在这些指定时段与区域没有可用影像：{', '.join(missing)}。")
     # Fixed-grid collections use the catalog grid origin across different dates
     # and subsets. Regional sensors can require a scene in the local UTM zone.
-    projection = grid(windows[0][1])
+    projection = grid(next(window for label, window in windows if counts[label]))
     parts = []
     for label, window in windows:
+        if not counts[label]:
+            empty = ee.Image.constant([0] * len(bands)).rename(list(bands)).updateMask(ee.Image.constant(0))
+            parts.append((label, empty))
+            continue
         inputs = window.map(lambda image: _prepared(image, dataset, bands))
         reduced = inputs.mean() if args.reducer == "mean" else inputs.median()
         parts.append((label, reduced))
     # Keep the reduction grid separate. Setting it on a collection composite can
     # introduce an intermediate resampling when the caller selects a new scale.
     return Raster(dataset.id, bands, regions, tuple(parts), projection,
-                  processing=(f"{args.start} 至 {args.end}（结束日不含）", f"时间聚合 {args.reducer}",
+                  processing=(f"{periods[0][1]} 至 {periods[-1][2]}（结束日不含）", f"时间聚合 {args.reducer}",
                               preparation,
+                              *(("无可用影像的月份保留为空值",) if missing else ()),
                               "数据集参考网格" if dataset.grid == "dataset" else "区域首景参考网格"))
 
 
@@ -387,7 +408,9 @@ def _statistics(args: StatsStep, raster: Raster, regions: tuple[Region, ...], st
     if all(all(cell is None for cell in row[3:]) for row in rows):
         raise WorkflowError("no_valid_pixels", "指定区域没有可用像元。")
     technique = tuple(item for item in raster.processing if not item.endswith("（结束日不含）"))
-    return TableData("区域统计", ["区域", "时段", "波段", *metrics], rows,
+    monthly = all(len(period) == 7 and period[4] == "-" for period, _ in raster.parts)
+    title = f"{'、'.join(bands)} 月度区域统计" if monthly else "区域统计"
+    return TableData(title, ["区域", "时段", "波段", *metrics], rows,
                      [raster.dataset, *raster.processing, f"统计尺度 {args.scale} m"],
                      merge_key=(raster.dataset, technique, bands, tuple(metrics), args.scale),
                      audit={"crs": result["crs"], "bands": bands, "metrics": metrics})
@@ -977,6 +1000,25 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
         if failed:
             first_failure = next(step.id for step in plan.steps if step.id in failed)
             raise failed[first_failure]
+    if plan.chart and not ctx.run.tables:
+        raise WorkflowError("chart_data_missing", "没有生成可绘图的数据表。")
+    if plan.chart == "line" and any(isinstance(step, RasterStep) and step.period == "monthly" for step in plan.steps):
+        if not any(_has_monthly_series(table) for table in ctx.run.tables):
+            raise WorkflowError("insufficient_chart_data", "至少需要两个有有效统计值的月份才能绘制时序曲线。已有结果仍可查看。")
     if isinstance(plan, MapPlan):
         return "已生成地图图层。" + "、".join(layer.title for layer in ctx.run.layers) + "。图层详情列出范围、数据和实际时段。"
+    if plan.chart and ctx.run.layers:
+        return "已加载地图图层，并生成统计图。可在对话里展开图表或下载原始统计值。"
     return "分析已完成。结果包含本次使用的数据和参数，可在工作台查看或下载。"
+
+
+def _has_monthly_series(table) -> bool:
+    if table.headers[:3] != ["区域", "时段", "波段"]:
+        return False
+    observations = {}
+    for region, month, band, *values in table.rows:
+        if isinstance(month, str) and len(month) == 7 and "-" in month:
+            for metric, value in enumerate(values):
+                if isinstance(value, (int, float)) and isfinite(value):
+                    observations.setdefault((region, band, metric), set()).add(month)
+    return any(len(months) >= 2 for months in observations.values())

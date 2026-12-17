@@ -110,7 +110,7 @@ ACTION_INTENTS = {
 
 ACTIONS = {
     "find_event_and_show": (EventSearchRequest, "Find a persistent high or low numeric signal at a data-selected location and time, then map a covering scene from another sensor. Where the user names a sensor family instead of a platform, consider two compatible collections."),
-    "execute_analysis_plan": (AnalysisPlan, "Perform explicit analysis, including preflight checks for missing bands, data and coverage. Preserve the exact requested selectors, even if unavailable. Returns validated computation or a specific data error."),
+    "execute_analysis_plan": (AnalysisPlan, "Perform analysis or multiple deliverables in one graph. A map plus a chart requires show_raster, a table-producing step and chart. Preserve the requested data, scope and dates."),
     "research_and_show_map": (ResearchMapRequest, "Check official Earth Engine sources and display a raster. Use for a turn requesting both deliverables. Include the prepared map plan when possible."),
     "answer_direct": (DirectAnswer, "Answer conversation or stable GIS concepts when no source check is requested or needed."),
     "workspace_help": (WorkspaceHelp, "Answer who you are, what this workbench does, or what assets it can access in this session. No lookup."),
@@ -150,6 +150,12 @@ asked to read asset entries. Use answer_direct for stable concepts. Check Earth 
 facts with research_gee, including method API references for how-to questions. Guide keys include {gee_knowledge.GUIDES}.
 Use research_and_show_map when both research and displaying a dataset are explicitly requested.
 Use show_map for display alone. A map deliverable must contain show_raster, not an arbitrary statistics table.
+When a user requests both a map and a computed chart or table, use one execute_analysis_plan with both
+deliverables. Separate imagery used for display from time-series analysis when their bands or periods differ.
+A temporal curve requires multiple observations. When an intra-year trend has no requested cadence, use
+monthly raster periods, derive the requested index if necessary, reduce each period with a stats step, and
+set chart=line. Use lookback_months for a relative interval of complete months; reserve recent_available
+for a separate single-window display or analysis. Prefer a clear region-wide statistic and disclose the scope.
 Populate a region or an explicitly requested viewport when displaying a public catalogue raster.
 When correcting a plan, keep the requested deliverables and correct the invalid parameters.
 For natural color, load the red, green and blue bands in that order and set those bands in show_raster.
@@ -377,6 +383,44 @@ def _combine_dispatch(calls):
     raise WorkflowError("deepseek_invalid_tool", "请用一个与本轮目标匹配的工具计划。")
 
 
+_CHART_REQUEST = re.compile(
+    r"(?:画|绘制|生成|输出|给(?:我|出)?|计算|统计|做)[^。！？；，,;?!]{0,58}(?:曲线|折线图|柱状图|图表)"
+    r"|\b(?:plot|draw|chart|produce|make|generate)\b[^.?!;]{0,48}\b(?:chart|plot|curve|time series)\b",
+    re.I,
+)
+_MAP_REQUEST = re.compile(
+    r"(?:加载[^。！？；，,;?!]{0,45}(?:影像|地图|图层|栅格)|上图|加到地图|叠加到地图|显示到地图)"
+    r"|\b(?:add|load|show|display)\b[^.?!;]{0,55}\b(?:map|imagery)\b",
+    re.I,
+)
+
+
+def _explicit_request(pattern: re.Pattern, message: str) -> str | None:
+    for clause in re.split(r"[。！？；，,;?!\n]", message):
+        match = pattern.search(clause)
+        if match and not re.search(r"不要|不用|无需|别|如何|怎么|\b(?:do not|don't|without|how to)\b",
+                                   clause[:match.start()], re.I):
+            return match.group()
+    return None
+
+
+def _missing_plan_deliverables(plan: AnalysisPlan | None, message: str) -> list[str]:
+    chart_request = _explicit_request(_CHART_REQUEST, message)
+    if not chart_request:
+        return []
+    map_request = _explicit_request(_MAP_REQUEST, message)
+    if plan is None:
+        return ["the requested map layer and computed chart"] if map_request else []
+    missing = []
+    if not plan.chart:
+        missing.append("the requested chart and its data table")
+    elif plan.chart != "line" and re.search(r"折线图|曲线|\b(?:line chart|curve)\b", chart_request, re.I):
+        missing.append("a line chart as requested")
+    if map_request and not any(step.op == "show_raster" for step in plan.steps):
+        missing.append("the requested map layer")
+    return missing
+
+
 def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, current_sample=None, raster_run=None):
     full = os.getenv("GEE_WORKBENCH_FULL_SCHEMA") == "1"
     if details.get("map_layers"):
@@ -400,6 +444,22 @@ def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, 
         if cleaned and not ctx.run.conversation_title:
             ctx.run.conversation_title = cleaned[:80]
 
+    def plan_turn():
+        result = choose_tool(actions, tools, system, ctx.run.message, details, history=history,
+                             max_tokens=1500, usage_observer=ctx.record_model_usage, combine_calls=_combine_dispatch,
+                             title_observer=capture_title if ctx.run.conversation_title is None else None)
+        action, args, tokens = result
+        plan = args if isinstance(args, AnalysisPlan) else getattr(args, "plan", None)
+        missing = [] if isinstance(args, Clarification) else _missing_plan_deliverables(plan, ctx.run.message)
+        if missing:
+            error = WorkflowError("deliverables_missing",
+                                  "计划缺少用户请求的交付物。Use execute_analysis_plan for "
+                                  + " and ".join(missing) + " in the same turn.")
+            error.total_tokens = tokens
+            error.previous_action = action
+            raise error
+        return result
+
     for attempt in range(2):
         started = perf_counter()
         ctx.run.model_calls += 1
@@ -409,9 +469,7 @@ def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, 
         try:
             action, args, tokens = ctx.step(
                 "匹配任务和参数" if not attempt else "修正任务参数",
-                lambda: choose_tool(actions, tools, system, ctx.run.message, details, history=history,
-                                    max_tokens=1500, usage_observer=ctx.record_model_usage, combine_calls=_combine_dispatch,
-                                    title_observer=capture_title if ctx.run.conversation_title is None else None),
+                plan_turn,
             )
             options = dict(store=ctx.store, current_sample=current_sample, raster_run=raster_run)
             if isinstance(args, AnalysisPlan):
@@ -424,7 +482,7 @@ def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, 
             invalid_tokens = getattr(exc, "total_tokens", None)
             if invalid_tokens is not None:
                 ctx.run.total_tokens = (ctx.run.total_tokens or 0) + invalid_tokens
-            if exc.code not in {"plan_invalid", "deepseek_invalid_tool", "region_required"} or attempt:
+            if exc.code not in {"plan_invalid", "deepseek_invalid_tool", "region_required", "deliverables_missing"} or attempt:
                 raise
             if exc.code == "region_required" and plan is not None:
                 if tokens is not None:
@@ -433,7 +491,10 @@ def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, 
                 if isinstance(args, ResearchMapRequest):
                     return action, args.model_copy(update={"plan": repaired})
                 return action, repaired
-            details = {**details, "previous_plan_errors": str(exc), "previous_action": action}
+            if exc.code == "deliverables_missing" or _missing_plan_deliverables(None, ctx.run.message):
+                actions = {"execute_analysis_plan": ACTIONS["execute_analysis_plan"]}
+                tools = tool_definitions(actions, compact=not full)
+            details = {**details, "previous_plan_errors": str(exc), "previous_action": getattr(exc, "previous_action", action)}
         else:
             if tokens is not None:
                 ctx.run.total_tokens = (ctx.run.total_tokens or 0) + tokens
@@ -826,6 +887,8 @@ def execute_run(run: WorkbenchRun, store: WorkbenchStore) -> None:
         run.error_code = exc.code if isinstance(exc, WorkflowError) else "execution_error"
         run.status = "needs_input" if run.error_code in {"region_required", "point_required", "dates_required", "map_period_missing", "event_dates_required", "registered_reference_required", "sample_reference_missing", "raster_reference_missing", "evi_reference_missing", "map_layer_required", "display_bands_required"} else "failed"
         run.reply = "这次没有生成可执行的计划。请明确要交付的图层、表格或其他结果。" if run.error_code == "plan_invalid" else _error_text(exc)
+        if run.error_code == "deliverables_missing":
+            run.reply = "这次的计划未能覆盖你要求的全部交付物，未继续执行不完整的分析。"
     finally:
         if execution_start is not None:
             run.execution_seconds = round(perf_counter() - execution_start, 3)

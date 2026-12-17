@@ -1,5 +1,6 @@
 """Regressions for graph validation, recovery, and reusable analysis inputs."""
 
+from datetime import date
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +11,7 @@ from pydantic import ValidationError
 
 from backend.app.agents import workbench
 from backend.app.core.errors import WorkflowError
-from backend.app.models.analysis_plan import AnalysisPlan, RasterArtifact, RasterPartRecord
+from backend.app.models.analysis_plan import AnalysisPlan, MapPlan, RasterArtifact, RasterPartRecord, RasterStep
 from backend.app.models.workbench import PointsArtifact, WorkbenchRequest
 from evaluation.legacy_recipe_ranking import retrieve_recipes
 from backend.app.services import analysis_engine as engine
@@ -81,6 +82,42 @@ class AnalysisPlanTest(unittest.TestCase):
         self.assertEqual(run.total_tokens, 55)
         self.assertIn("summary.raster", choose.call_args.args[4]["previous_plan_errors"])
         execute.assert_called_once()
+
+    def test_map_only_does_not_complete_an_explicit_map_and_chart_request(self):
+        region = {"name": "R", "bbox": [-1, 47, -0.99, 47.01]}
+        raster = {"id": "context", "op": "raster", "dataset": "COPERNICUS/S2_SR_HARMONIZED",
+                  "bands": ["B4", "B3", "B2"], "date_policy": "recent_available"}
+        display = {"id": "display", "op": "show_raster", "raster": "context"}
+        map_only = MapPlan(regions=[region], steps=[raster, display])
+        combined = AnalysisPlan(regions=[region], chart="line", steps=[
+            raster, display,
+            {**raster, "id": "monthly", "bands": ["B3", "B8"], "date_policy": None, "lookback_months": 6,
+             "period": "monthly"},
+            {"id": "water", "op": "derive", "raster": "monthly", "index": "NDWI"},
+            {"id": "stats", "op": "stats", "raster": "water", "bands": ["NDWI"], "metrics": ["mean"], "scale": 20},
+        ])
+        run = workbench.new_run(WorkbenchRequest(
+            message="加载近期 Sentinel-2 影像到 [-1,47,-0.99,47.01]，并绘制过去半年 NDWI 区域均值折线图。"), self.store)
+        with (patch.object(workbench, "choose_tool", side_effect=[
+                  ("show_map", map_only, 20), ("execute_analysis_plan", combined, 40),
+              ]) as choose, patch.object(engine, "execute_plan", return_value="complete") as execute):
+            workbench.execute_run(run, self.store)
+        self.assertEqual(run.status, "complete")
+        self.assertEqual(run.total_tokens, 60)
+        self.assertEqual(run.steps[0].status, "failed")
+        self.assertEqual([*choose.call_args.args[0]], ["execute_analysis_plan"])
+        self.assertEqual(execute.call_args.args[1].chart, "line")
+        execute.assert_called_once()
+
+    def test_calendar_months_preserve_relative_and_partial_boundaries(self):
+        args = RasterStep(id="r", op="raster", dataset="a", bands=["b"], lookback_months=12, period="monthly")
+        periods = engine._periods(args, date(2026, 12, 17))
+        self.assertEqual(len(periods), 12)
+        self.assertEqual(periods[0], ("2025-12", date(2025, 12, 1), date(2026, 1, 1)))
+        self.assertEqual(periods[-1], ("2026-11", date(2026, 11, 1), date(2026, 12, 1)))
+        partial = RasterStep(id="r", op="raster", dataset="a", bands=["b"], start=date(2024, 2, 12),
+                             end=date(2024, 3, 1), period="monthly")
+        self.assertEqual(engine._periods(partial), [("2024-02", date(2024, 2, 12), date(2024, 3, 1))])
 
     def test_retry_for_transient_only(self):
         class HttpCause(Exception):
