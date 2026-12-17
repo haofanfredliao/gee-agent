@@ -218,8 +218,11 @@ class HostedWorkbenchTest(TestCase):
         self.assertEqual(details.headers["Cache-Control"], "private, no-store")
         for client, path in ((a, paths[1]), (b, paths[2])):
             self.assertEqual(client.get(path + url).status_code, 404)
+            self.assertEqual(client.get(path + "/conversations").json()["items"], [])
+            self.assertEqual(client.delete(path + f'/conversations/{submitted.json()["id"]}', headers=self.headers).status_code, 404)
             self.assertEqual(client.get(path + url + "/tables/table-1.csv").status_code, 404)
             self.assertEqual(client.get(path + url + "/rasters/result/tiles/0/0/0.png").status_code, 404)
+        self.assertEqual(a.delete(paths[0] + f'/conversations/{submitted.json()["id"]}').status_code, 403)
         self.assertEqual([item["id"] for item in a.get(paths[0] + "/runs").json()], [submitted.json()["id"]])
 
     def test_project_selection_distinguishes_compute_and_render(self):

@@ -10,7 +10,7 @@ import {Figure, suggestChart, type PlotView} from './Charts';
 import {basemapKey, basemapOptions, preferredBasemap, WorkspaceMap, type BaseMap, type MapMode} from './Map';
 import {drawingCounts, drawingId, drawingKey, geoJsonBounds, geometryBounds, readDrawings, shapeNames} from './drawings';
 import {api as request, ApiError, scopedUrl, assetUrl, runsUrl, workspace, type Asset, type AssetDetail, type Bbox, type GeometryInput,
-        type AnalysisSource, type ComposerReference, type DrawingFeature, type DrawingLayer,
+        type AnalysisSource, type ComposerReference, type ConversationPage, type ConversationSummary, type DrawingFeature, type DrawingLayer,
         type Inspection, type LayerTile, type MapLayer, type NewAsset, type PlaceChoice, type ProjectPage,
         type RasterStyleProfile, type RunOutput, type RunSummary, type Snapshot, type TaskRun} from './api';
 
@@ -38,6 +38,12 @@ function drawingReference(layer: DrawingLayer, feature?: DrawingFeature): Compos
 }
 
 type WorkspaceInfo = {project: string | null; carto_basemap_url: string | null};
+type ConversationDraft = {message: string; refs: ComposerReference[]};
+
+function readConversationDraft(key: string): ConversationDraft | null {
+  try {return JSON.parse(localStorage.getItem(key) ?? 'null');}
+  catch {return null;}
+}
 
 export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity; accountMenu?: ReactNode}) {
   const id = identity?.id;
@@ -51,10 +57,9 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   const styleProfiles = useRef(new Map<string, Snapshot<RasterStyleProfile>>());
   const earlyAssetEdits = useRef<Map<string, Asset> | null>(new Map());
   const previewRequest = useRef<AbortController | null>(null);
-  const [savedDraft] = useState<{message: string; refs: ComposerReference[]} | null>(() => {
-    try {return JSON.parse(localStorage.getItem(draftKey) ?? 'null');}
-    catch {return null;}
-  });
+  const [runId, setRunId] = useState(() => localStorage.getItem(runKey) ?? '');
+  const chatDraftKey = (id: string) => `${draftKey}:${id || 'new'}`;
+  const [savedDraft] = useState(() => readConversationDraft(chatDraftKey(runId)) ?? readConversationDraft(draftKey));
   const url = (path: string) => scopedUrl(id, path);
   function api<T>(path: string, body?: unknown, signal?: AbortSignal, method?: string): Promise<T> {
     const activeSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
@@ -97,9 +102,12 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   const [inspection, setInspection] = useState<Inspection | null>(null);
   const [refs, setRefs] = useState<ComposerReference[]>(savedDraft?.refs ?? []);
   const [history, setHistory] = useState<RunSummary[]>([]);
-  const [runId, setRunId] = useState(() => localStorage.getItem(runKey) ?? '');
   const [active, setActive] = useState<TaskRun | null>(null);
   const [ancestors, setAncestors] = useState<TaskRun[]>([]);
+  const [exhaustedAnchor, setExhaustedAnchor] = useState('');
+  const [historyError, setHistoryError] = useState('');
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const olderRequest = useRef<AbortController | null>(null);
   const [message, setMessage] = useState(savedDraft?.message ?? '');
   const [agentError, setAgentError] = useState('');
   const [notice, setNotice] = useState('');
@@ -116,6 +124,8 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   const publishedRuns = useRef(new Set<string>());
   const current = active?.id === runId ? active : null;
   const working = sending || Boolean(runId && (!current || busyRun(current.status)) && !agentError);
+  const oldestTurn = ancestors[0];
+  const hasOlder = Boolean(oldestTurn?.parent_run_id && oldestTurn.id !== exhaustedAnchor);
 
   function toast(text: string) {
     if (lifetime.signal.aborted) return;
@@ -141,9 +151,13 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   }, [drawings]);
 
   useEffect(() => {
-    try {localStorage.setItem(draftKey, JSON.stringify({message, refs}));}
+    if (runId && restoreContext.current) return;
+    try {
+      localStorage.setItem(chatDraftKey(runId), JSON.stringify({message, refs}));
+      localStorage.removeItem(draftKey);
+    }
     catch { /* Quota errors leave the current draft in memory. */ }
-  }, [id, draftKey, message, refs]);
+  }, [draftKey, runId, message, refs]);
 
   useEffect(() => {
     api<WorkspaceInfo>(`${workspace}/workspace`).then(setInfo).catch(e => {
@@ -193,7 +207,6 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
       try {
         const value = await api<TaskRun>(`${runsUrl}/${runId}`, undefined, request.signal);
         if (request.signal.aborted) return;
-        setActive(value);
         if (identity && (value.error_code === 'gee_reconnect' || value.error_code === 'gee_auth_required')) {
           identity.onAuthError(new ApiError(value.reply, 401, value.error_code));
         }
@@ -206,6 +219,8 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
             return [...old, ...restored.filter(item => !old.some(value => value.id === item.id))].slice(0, 10);
           });
         }
+        if (request.signal.aborted) return;
+        setActive(value);
         if (busyRun(value.status)) timer = setTimeout(poll, 850);
       } catch (e) {
         if (!request.signal.aborted) setAgentError(getError(e));
@@ -234,23 +249,48 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
     }).catch(e => toast(getError(e)));
   }, [current?.id, choicesKey]);
 
-  const parentId = current?.parent_run_id;
   useEffect(() => {
+    if (!runId) return;
     const request = new AbortController();
-    setAncestors([]);
-    async function load() {
-      let id = parentId;
-      const items: TaskRun[] = [];
-      for (let i = 0; i < 5 && id; ++i) {
-        const item: TaskRun = await api<TaskRun>(`${runsUrl}/${id}`, undefined, request.signal);
-        items.unshift(item);
-        id = item.parent_run_id;
-      }
-      if (!request.signal.aborted) setAncestors(items);
+    void api<TaskRun[]>(`${runsUrl}/${runId}/ancestors`, undefined, request.signal).then(items => {
+      if (request.signal.aborted) return;
+      const chronological = [...items].reverse();
+      setAncestors(previous => {
+        if (previous.at(-1)?.id !== items[0]?.id) return chronological;
+        const fetched = new Set(items.map(item => item.id));
+        return [...previous.filter(item => !fetched.has(item.id)), ...chronological];
+      });
+      setHistoryError('');
+    }).catch(error => {
+      if (request.signal.aborted) return;
+      if (error instanceof ApiError && (error.status === 404 || error.code === 'conversation_deleted')) openThread();
+      else setHistoryError(getError(error));
+    });
+    return () => {
+      request.abort();
+      olderRequest.current?.abort();
+    };
+  }, [runId]);
+
+  async function loadOlderTurns() {
+    if (!hasOlder || loadingOlder) return;
+    const request = new AbortController();
+    olderRequest.current = request;
+    setLoadingOlder(true);
+    setHistoryError('');
+    try {
+      // The current oldest turn is the anchor. The server returns its preceding turns.
+      const anchor = oldestTurn;
+      const items = await api<TaskRun[]>(`${runsUrl}/${anchor.id}/ancestors`, undefined, request.signal);
+      if (request.signal.aborted) return;
+      if (!items.length) setExhaustedAnchor(anchor.id);
+      setAncestors(previous => [...items.reverse(), ...previous]);
+    } catch (error) {
+      if (!request.signal.aborted) setHistoryError(getError(error));
+    } finally {
+      if (!request.signal.aborted) setLoadingOlder(false);
     }
-    void load().catch(() => {});
-    return () => request.abort();
-  }, [parentId]);
+  }
 
   useEffect(() => {
     if (!working) return;
@@ -669,21 +709,37 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
                                               title: asset.title, spec: asset.chart ?? suggestChart(asset.table)});
   }
 
-  function newThread() {
-    setRunId('');
+  function openThread(nextId = '', status?: RunSummary['status']) {
+    if (nextId === runId || submitting.current) return;
+    const nextDraft = readConversationDraft(chatDraftKey(nextId));
+    setRunId(nextId);
     ++evidenceRequest.current;
     setEvidence([]);
     setActive(null);
     setAncestors([]);
-    setRefs([]);
-    setMessage('');
+    setExhaustedAnchor('');
+    setLoadingOlder(false);
+    setHistoryError('');
+    setActiveLayer('');
+    setRefs(nextDraft?.refs ?? []);
+    setMessage(nextDraft?.message ?? '');
     setAgentError('');
-    restoreContext.current = false;
+    restoreContext.current = Boolean(nextId && !nextDraft);
+    if (nextId && status && !busyRun(status)) publishedRuns.current.add(nextId);
+  }
+
+  async function deleteThread(conversation: ConversationSummary) {
+    await api<{id: string}>(`${workspace}/conversations/${conversation.id}`, undefined, undefined, 'DELETE');
+    if (conversation.latest.id === runId || conversation.id === runId) openThread();
+    try {localStorage.removeItem(chatDraftKey(conversation.latest.id));}
+    catch { /* The server has already removed this conversation from history. */ }
+    setHistory(old => old.filter(item => item.id !== conversation.latest.id && item.id !== conversation.id));
+    void api<RunSummary[]>(runsUrl).then(setHistory).catch(() => undefined);
   }
 
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (!message.trim() || working || submitting.current) return;
+    if (!message.trim() || working || submitting.current || runId && !current) return;
     submitting.current = true;
     setAgentError('');
     setSending(true);
@@ -700,6 +756,10 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
                                                    viewport: viewport.current, selected_raster});
       restoreContext.current = false;
       setHistory(old => [next, ...old.filter(item => item.id !== next.id)].slice(0, 20));
+      if (current) setAncestors(old => [...old, current]);
+      setLoadingOlder(false);
+      try {localStorage.removeItem(chatDraftKey(runId));}
+      catch { /* Submission succeeds even when the browser cannot update its draft. */ }
       setRunId(next.id);
       setMessage('');
     } catch (e) {setAgentError(getError(e));}
@@ -712,12 +772,12 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
     if (layer.features.length) choices.set(layer.id, drawingReference(layer));
     for (const feature of layer.features) choices.set(feature.id, drawingReference(layer, feature));
   }
-  for (const run of history) {
+  for (const run of [...(current ? [current] : []), ...[...ancestors].reverse(), ...history]) {
     for (const output of run.outputs ?? []) {
       const request = outputRequest(run.id, output);
       const id = `${request.ref}:${request.run_id ?? ''}:${request.output_id ?? ''}`;
       const type = {run_table: '统计表', run_raster: '影像', run_points: '样本点', legacy_evi: '影像'}[output.ref];
-      choices.set(id, {id, title: output.title, detail: `${type} · ${run.message.slice(0, 64)}`, request});
+      if (!choices.has(id)) choices.set(id, {id, title: output.title, detail: `${type} · ${run.message.slice(0, 64)}`, request});
     }
   }
   const target = drawings.find(item => item.id === drawingTarget);
@@ -834,7 +894,8 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
         </div>
       </div>}
       {agentOpen && <AgentPane workspaceId={id} active={current} activeSummary={history.find(item => item.id === runId)}
-        ancestors={ancestors} history={history} refs={refs}
+        runId={runId} ancestors={ancestors} refs={refs} openingLocked={sending}
+        hasOlder={hasOlder} loadingOlder={loadingOlder} loadOlder={loadOlderTurns} historyError={historyError}
         pending={sending || working && !current} message={message} now={now} error={agentError} onMessage={setMessage} send={send}
         options={[...choices.values()]} onReference={attachReference} onViewReference={viewReference}
         onViewSource={showSource} onPickGeometry={pickGeometry} onPickPlace={pickPlace}
@@ -844,8 +905,10 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
         }}
         removeRef={id => setRefs(old => old.filter(item => item.id !== id))} open={setFigure}
         pin={value => {void saveAsset(value).then(asset => toast(`已保存：${asset.title}`)).catch(e => toast(getError(e)));}}
-        readRun={(id, signal) => api<TaskRun>(`${runsUrl}/${id}`, undefined, signal)}
-        onWidth={setAgentWidth} onResize={endResize} newRun={newThread} close={() => setAgentOpen(false)} />}
+        readConversations={(before, signal) => api<ConversationPage>(
+          `${workspace}/conversations${before ? `?before=${encodeURIComponent(before)}` : ''}`, undefined, signal)}
+        deleteThread={deleteThread}
+        onWidth={setAgentWidth} onResize={endResize} openThread={openThread} close={() => setAgentOpen(false)} />}
       {figure && <Figure workspaceId={id} key={`${figure.runId}:${figure.table.id}:${figure.title ?? ''}`} view={figure} close={() => setFigure(null)}
         save={(chart, title) => saveAsset({ref: 'chart', run_id: figure.runId, output_id: figure.table.id, title, chart}).then(() => {})} />}
       {evidence.length > 0 && <button className="evidence-close surface" onClick={() => {++evidenceRequest.current; setEvidence([]);}}>清除图形高亮</button>}

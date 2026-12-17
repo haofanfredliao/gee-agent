@@ -7,7 +7,7 @@ from pathlib import Path
 
 from backend.app.core.config import _project_root
 from backend.app.models.analysis_plan import RasterArtifact
-from backend.app.models.workbench import PointsArtifact, RunOutput, RunSummary, WorkbenchRun
+from backend.app.models.workbench import ConversationPage, ConversationSummary, PointsArtifact, RunOutput, RunSummary, WorkbenchRun
 
 
 def summarize(payload: dict) -> RunSummary:
@@ -40,6 +40,7 @@ class WorkbenchStore:
         conn.execute("""CREATE TABLE IF NOT EXISTS workbench_points (
             id TEXT PRIMARY KEY, payload TEXT NOT NULL
         )""")
+        conn.execute("CREATE TABLE IF NOT EXISTS workbench_deleted_conversations (id TEXT PRIMARY KEY)")
         return conn
 
     def save(self, run: WorkbenchRun) -> None:
@@ -55,8 +56,85 @@ class WorkbenchStore:
 
     def recent(self) -> list[RunSummary]:
         with closing(self.connect()) as conn:
-            rows = conn.execute("SELECT payload FROM workbench_runs ORDER BY created_at DESC LIMIT 20").fetchall()
+            rows = conn.execute("""
+                WITH RECURSIVE hidden(id) AS (
+                    SELECT id FROM workbench_deleted_conversations
+                    UNION
+                    SELECT run.id FROM workbench_runs AS run
+                    JOIN hidden ON json_extract(run.payload, '$.parent_run_id') = hidden.id
+                )
+                SELECT payload FROM workbench_runs WHERE id NOT IN (SELECT id FROM hidden)
+                ORDER BY created_at DESC LIMIT 20
+            """).fetchall()
         return [summarize(json.loads(row[0])) for row in rows]
+
+    def conversations(self, before: str | None, limit: int) -> ConversationPage:
+        with closing(self.connect()) as conn:
+            rows = conn.execute("""
+                WITH RECURSIVE links AS (
+                    SELECT id, created_at, json_extract(payload, '$.parent_run_id') AS parent
+                    FROM workbench_runs
+                ), threads(root, id, created_at) AS (
+                    SELECT id, id, created_at FROM links
+                    WHERE parent IS NULL OR parent NOT IN (SELECT id FROM links)
+                    UNION ALL
+                    SELECT threads.root, links.id, links.created_at
+                    FROM threads JOIN links ON links.parent = threads.id
+                ), ranked AS (
+                    SELECT *, row_number() OVER (PARTITION BY root ORDER BY created_at DESC, id DESC) AS position
+                    FROM threads
+                )
+                SELECT ranked.root, latest.payload, json_extract(first.payload, '$.message')
+                FROM ranked
+                JOIN workbench_runs AS latest ON latest.id = ranked.id
+                JOIN workbench_runs AS first ON first.id = ranked.root
+                WHERE position = 1 AND
+                    ranked.root NOT IN (SELECT id FROM workbench_deleted_conversations) AND
+                    (? IS NULL OR (ranked.created_at, ranked.id) <
+                    (SELECT created_at, id FROM workbench_runs WHERE id = ?))
+                ORDER BY ranked.created_at DESC, ranked.id DESC LIMIT ?
+            """, (before, before, limit + 1)).fetchall()
+        items = [ConversationSummary(id=root, latest=summarize(json.loads(payload)), first_message=message)
+                 for root, payload, message in rows[:limit]]
+        return ConversationPage(items=items, before=items[-1].latest.id if len(rows) > limit else None)
+
+    def delete_conversation(self, root: str) -> bool:
+        with closing(self.connect()) as conn, conn:
+            result = conn.execute("""
+                INSERT INTO workbench_deleted_conversations (id)
+                SELECT id FROM workbench_runs WHERE id = ? AND NOT EXISTS (
+                    SELECT 1 FROM workbench_runs AS parent
+                    WHERE parent.id = json_extract(workbench_runs.payload, '$.parent_run_id')
+                ) ON CONFLICT DO UPDATE SET id = excluded.id
+            """, (root,))
+            return result.rowcount == 1
+
+    def conversation_deleted(self, run_id: str) -> bool:
+        with closing(self.connect()) as conn:
+            return conn.execute("""
+                WITH RECURSIVE chain(id) AS (
+                    SELECT ?
+                    UNION
+                    SELECT json_extract(run.payload, '$.parent_run_id')
+                    FROM workbench_runs AS run JOIN chain ON chain.id = run.id
+                )
+                SELECT 1 FROM workbench_deleted_conversations JOIN chain USING (id) LIMIT 1
+            """, (run_id,)).fetchone() is not None
+
+    def ancestors(self, run: WorkbenchRun, limit: int) -> list[WorkbenchRun]:
+        parents = []
+        seen = {run.id}
+        with closing(self.connect()) as conn:
+            parent_id = run.parent_run_id
+            while parent_id and parent_id not in seen and len(parents) < limit:
+                row = conn.execute("SELECT payload FROM workbench_runs WHERE id = ?", (parent_id,)).fetchone()
+                if row is None:
+                    break
+                parent = WorkbenchRun.model_validate_json(row[0])
+                parents.append(parent)
+                seen.add(parent_id)
+                parent_id = parent.parent_run_id
+        return parents
 
     def latest_sample_run(self) -> WorkbenchRun | None:
         with closing(self.connect()) as conn:

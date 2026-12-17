@@ -10,7 +10,7 @@ from backend.app.api.workbench_io import run_remote
 from backend.app.api.workbench_tiles import fetch_png, tile_response
 from backend.app.core.errors import WorkflowError
 from backend.app.core.tile_timing import tile_stage
-from backend.app.models.workbench import RasterOutputRef, RunSummary, WorkbenchRequest, WorkbenchRun
+from backend.app.models.workbench import ConversationPage, RasterOutputRef, RunSummary, WorkbenchRequest, WorkbenchRun
 from backend.app.services import lab2, layer_styles
 from backend.app.services.analysis_engine import tile_fetcher
 from backend.app.services.workbench_store import WorkbenchStore, summarize
@@ -24,6 +24,8 @@ def workbench_store(request: Request) -> WorkbenchStore:
 
 @router.post("/runs", response_model=RunSummary, status_code=status.HTTP_202_ACCEPTED)
 def submit(request: WorkbenchRequest, background: BackgroundTasks, store: WorkbenchStore = Depends(workbench_store)):
+    if request.parent_run_id and store.conversation_deleted(request.parent_run_id):
+        raise _conversation_deleted()
     run = new_run(request, store)
     background.add_task(execute_run, run, store)
     return RunSummary.model_validate(run.model_dump())
@@ -32,6 +34,24 @@ def submit(request: WorkbenchRequest, background: BackgroundTasks, store: Workbe
 @router.get("/runs", response_model=list[RunSummary])
 def recent(store: WorkbenchStore = Depends(workbench_store)):
     return store.recent()
+
+
+@router.get("/conversations", response_model=ConversationPage)
+def conversations(store: WorkbenchStore = Depends(workbench_store),
+                  before: str | None = Query(None, pattern=r"^[a-f0-9]{32}$"),
+                  limit: int = Query(20, ge=1, le=50)):
+    return store.conversations(before, limit)
+
+
+@router.delete("/conversations/{conversation_id}")
+def delete_conversation(conversation_id: str, store: WorkbenchStore = Depends(workbench_store)):
+    if not store.delete_conversation(conversation_id):
+        raise HTTPException(404, detail={"message": "找不到这个对话。"})
+    return {"id": conversation_id}
+
+
+def _conversation_deleted() -> HTTPException:
+    return HTTPException(410, detail={"code": "conversation_deleted", "message": "这条对话已删除。"})
 
 
 @router.get("/regions/hong-kong")
@@ -44,6 +64,20 @@ def details(run_id: str, store: WorkbenchStore = Depends(workbench_store)):
     run = store.get(run_id)
     if run is None:
         raise HTTPException(404, detail={"message": "找不到这个任务。"})
+    return _run_details(run, store)
+
+
+@router.get("/runs/{run_id}/ancestors", response_model=list[WorkbenchRun])
+def ancestors(run_id: str, store: WorkbenchStore = Depends(workbench_store), limit: int = Query(8, ge=1, le=30)):
+    if store.conversation_deleted(run_id):
+        raise _conversation_deleted()
+    run = store.get(run_id)
+    if run is None:
+        raise HTTPException(404, detail={"message": "找不到这个任务。"})
+    return [_run_details(parent, store) for parent in store.ancestors(run, limit)]
+
+
+def _run_details(run: WorkbenchRun, store: WorkbenchStore) -> WorkbenchRun:
     for layer in run.layers:
         if layer.url.startswith("/api/lab2/products/") and layer.url.endswith("/layer"):
             layer.url = layer.url.replace("/api/lab2/products/", "/api/workbench/evi/", 1)

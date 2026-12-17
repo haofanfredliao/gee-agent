@@ -4,7 +4,7 @@ import {IconButton} from './Icon';
 import {DataTable, Plot, suggestChart, type PlotView} from './Charts';
 import {copy} from './copy';
 import {PanelResize} from './PanelResize';
-import {runsUrl, scopedUrl, type AnalysisSource, type ComposerReference, type NewAsset, type PlaceChoice, type RunOutput, type RunStatus, type RunSummary, type TaskRun} from './api';
+import {runsUrl, scopedUrl, type AnalysisSource, type ComposerReference, type ConversationPage, type ConversationSummary, type NewAsset, type PlaceChoice, type RunOutput, type RunStatus, type RunSummary, type TaskRun} from './api';
 
 export const statusNames: Record<RunStatus, string> = copy.run.statuses;
 export function busyRun(status?: RunStatus) {
@@ -28,7 +28,12 @@ interface Props {
   active: TaskRun | null;
   activeSummary?: RunSummary;
   ancestors: TaskRun[];
-  history: RunSummary[];
+  runId: string;
+  openingLocked: boolean;
+  hasOlder: boolean;
+  loadingOlder: boolean;
+  loadOlder: () => Promise<void>;
+  historyError: string;
   refs: ComposerReference[];
   options: ComposerReference[];
   onReference: (value: ComposerReference) => void;
@@ -46,10 +51,11 @@ interface Props {
   removeRef: (id: string) => void;
   open: (view: PlotView) => void;
   pin: (asset: NewAsset) => void;
-  readRun: (id: string, signal: AbortSignal) => Promise<TaskRun>;
+  readConversations: (before: string | null, signal: AbortSignal) => Promise<ConversationPage>;
+  deleteThread: (conversation: ConversationSummary) => Promise<void>;
   onWidth: (width: number) => void;
   onResize: () => void;
-  newRun: () => void;
+  openThread: (id?: string, status?: RunStatus) => void;
   close: () => void;
 }
 
@@ -175,16 +181,20 @@ function Turn({run, workspaceId, now, open, pin, onViewSource, onPickGeometry, o
 }
 
 export function AgentPane(props: Props) {
-  const [view, setView] = useState<'thread' | 'history' | 'task'>('thread');
-  const [taskId, setTaskId] = useState('');
-  const [task, setTask] = useState<TaskRun | null>(null);
-  const [problem, setProblem] = useState('');
+  const [view, setView] = useState<'thread' | 'history'>('thread');
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [nextPage, setNextPage] = useState<string | null>(null);
+  const [historyRequest, setHistoryRequest] = useState<{before: string | null} | null>(null);
+  const [listError, setListError] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
   const hasThread = props.active || props.ancestors.length;
   const busy = props.pending || busyRun(props.active?.status);
   const active = props.active ?? props.activeSummary;
   const conversationTitle = active ? runTitle(active) : copy.conversation.title;
-  const heading = view === 'thread' ? conversationTitle : view === 'history' ? '历史任务' : task ? runTitle(task) : '任务详情';
-  const history = props.history.filter(item => item.id !== active?.id);
+  const heading = view === 'thread' ? conversationTitle : '历史对话';
+  const listedCurrent = conversations.some(item => item.latest.id === props.runId);
   const headingElement = useRef<HTMLHeadingElement>(null);
   const previousView = useRef(view);
   const thread = useRef<HTMLDivElement>(null);
@@ -195,13 +205,21 @@ export function AgentPane(props: Props) {
     previousView.current = view;
   }, [view]);
   useEffect(() => {
-    if (view !== 'task' || !taskId) return;
+    if (view !== 'history' || !historyRequest) return;
     const request = new AbortController();
-    props.readRun(taskId, request.signal).then(value => {
-      if (!request.signal.aborted) setTask(value);
-    }).catch(error => {if (!request.signal.aborted) setProblem(error.message);});
+    const {before} = historyRequest;
+    props.readConversations(before, request.signal).then(page => {
+      if (request.signal.aborted) return;
+      setConversations(existing => {
+        if (!before) return page.items;
+        const seen = new Set(existing.map(item => item.id));
+        return [...existing, ...page.items.filter(item => !seen.has(item.id))];
+      });
+      setNextPage(page.before);
+    }).catch(error => {if (!request.signal.aborted) setListError(error.message);})
+      .finally(() => {if (!request.signal.aborted) setHistoryRequest(null);});
     return () => request.abort();
-  }, [view, taskId]);
+  }, [view, historyRequest]);
   useEffect(() => {
     const pane = thread.current;
     if (!pane || view !== 'thread') return;
@@ -209,36 +227,90 @@ export function AgentPane(props: Props) {
     currentId.current = props.active?.id;
     if (follow.current) pane.scrollTop = pane.scrollHeight;
   }, [view, props.active?.id, props.active?.status, props.active?.steps.length, props.ancestors.length]);
+  function showHistory() {
+    setView('history');
+    setListError('');
+    setNextPage(null);
+    setDeleteTarget('');
+    setDeleteError('');
+    setHistoryRequest({before: null});
+  }
+
+  function openConversation(id?: string, status?: RunStatus) {
+    props.openThread(id, status);
+    setView('thread');
+  }
+
+  async function confirmDelete(conversation: ConversationSummary) {
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      await props.deleteThread(conversation);
+      setConversations(items => items.filter(item => item.id !== conversation.id));
+      setDeleteTarget('');
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : '删除对话失败。');
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   return <aside className="agent-pane surface" aria-label={copy.conversation.title}>
     <PanelResize side="right" onWidth={props.onWidth} onFinish={props.onResize} />
     <header className="pane-head agent-pane-head">
-      {view !== 'history' && <IconButton name="back" label={view === 'task' ? '返回列表' : '查看历史任务'} onClick={() => setView('history')} />}
+      {view === 'thread' && <IconButton name="back" label="查看历史对话" onClick={showHistory} />}
       <h2 ref={headingElement} tabIndex={-1} title={heading}>{heading}</h2>
       <div className="actions">
-        <IconButton name="add" label={copy.conversation.new} disabled={busy} onClick={() => {props.newRun(); setView('thread');}} />
+        <IconButton name="add" label={copy.conversation.new} disabled={props.openingLocked || deleting} onClick={() => openConversation()} />
         <IconButton name="collapse" label={copy.conversation.close} onClick={props.close} />
       </div>
     </header>
     {view === 'history' && <div className="history-list pane-scroll pad">
-      <button type="button" aria-current="true" onClick={() => setView('thread')}>
+      {!listedCurrent && <button type="button" aria-current="true" disabled={deleting} onClick={() => setView('thread')}>
         <span>{active ? conversationTitle : props.message.trim() || props.refs.length ? '对话草稿' : '新对话'}
           {active && <time dateTime={active.created_at}>{new Date(active.created_at).toLocaleString()}</time>}</span>
         {active && <small className="run-tag" data-status={active.status}>{statusNames[active.status]}</small>}
-      </button>
-      {history.map(item => <button type="button" key={item.id} title={item.message} onClick={() => {setTask(null); setProblem(''); setTaskId(item.id); setView('task');}}>
-        <span>{runTitle(item)}<time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString()}</time></span>
-        <small className="run-tag" data-status={item.status}>{statusNames[item.status]}</small>
-      </button>)}
-    </div>}
-    {view === 'task' && <div className="thread">
-      {task?.id === taskId ? <Turn workspaceId={props.workspaceId} run={task} now={props.now} open={props.open} pin={props.pin}
-        onViewSource={props.onViewSource} onViewOutput={props.onViewOutput} /> :
-        problem ? <p className="error" role="alert">{problem}</p> : <p className="small" role="status">正在读取任务…</p>}
+      </button>}
+      {conversations.map(conversation => {
+        const {id, latest, first_message} = conversation;
+        const title = runTitle({...latest, message: first_message});
+        return <div className="history-entry" key={id}>
+          <div className="history-row">
+            <button className="history-open" type="button" title={title}
+              aria-current={latest.id === props.runId} disabled={props.openingLocked || deleting}
+              onClick={() => openConversation(latest.id, latest.status)}>
+              <span>{title}<time dateTime={latest.created_at}>{new Date(latest.created_at).toLocaleString()}</time></span>
+              <small className="run-tag" data-status={latest.status}>{statusNames[latest.status]}</small>
+            </button>
+            <IconButton name="trash" label={`删除对话 · ${title}`} disabled={props.openingLocked || deleting}
+              onClick={() => {setDeleteTarget(id); setDeleteError('');}} />
+          </div>
+          {deleteTarget === id && <div className="history-confirm" role="group" aria-label="确认删除对话">
+            <p className="small">删除「{title}」？已保存的资产仍可使用。</p>
+            {deleteError && <p className="small error" role="alert">{deleteError}</p>}
+            <div className="actions">
+              <button type="button" disabled={deleting} onClick={() => setDeleteTarget('')}>取消</button>
+              <button type="button" className="error" disabled={deleting} onClick={() => void confirmDelete(conversation)}>
+                {deleting ? '删除中…' : '删除'}
+              </button>
+            </div>
+          </div>}
+        </div>;
+      })}
+      {listError && <p className="small error" role="alert">{listError}</p>}
+      {historyRequest ? <p className="small" role="status">正在读取对话…</p> :
+        (nextPage || listError) && <button type="button" onClick={() => {
+          setListError('');
+          setHistoryRequest({before: nextPage});
+        }}>{listError ? '重试' : '加载更多对话'}</button>}
     </div>}
     <div className="thread live-thread" hidden={view !== 'thread'} ref={thread} onScroll={event => {
       const {scrollHeight, scrollTop, clientHeight} = event.currentTarget;
       follow.current = scrollHeight - scrollTop - clientHeight < 45;
     }}>
+      {props.hasOlder && <button type="button" className="older-turns" disabled={props.loadingOlder}
+        onClick={() => {follow.current = false; void props.loadOlder();}}>{props.loadingOlder ? '正在加载…' : '加载更早的消息'}</button>}
+      {props.historyError && <p className="small error" role="alert">{props.historyError}</p>}
       {props.ancestors.map(run => <Turn workspaceId={props.workspaceId} key={run.id} run={run} now={props.now} open={props.open} pin={props.pin} onViewSource={props.onViewSource} onPickGeometry={props.onPickGeometry} onPickPlace={props.onPickPlace} onViewOutput={props.onViewOutput} />)}
       {props.active && <Turn workspaceId={props.workspaceId} run={props.active} now={props.now} open={props.open} pin={props.pin} onViewSource={props.onViewSource} onPickGeometry={props.onPickGeometry} onPickPlace={props.onPickPlace} onViewOutput={props.onViewOutput} />}
       {!props.active && props.pending && <div className="turn-status"><i className="working" aria-hidden="true" />{copy.run.submitting}</div>}
@@ -248,7 +320,7 @@ export function AgentPane(props: Props) {
       </div>}
     </div>
     {view === 'thread' && <Composer message={props.message} refs={props.refs} options={props.options}
-      disabled={busy} error={props.error} onMessage={props.onMessage} send={props.send} removeRef={props.removeRef}
+      disabled={busy || Boolean(props.runId && !props.active)} error={props.error} onMessage={props.onMessage} send={props.send} removeRef={props.removeRef}
       onReference={props.onReference} onViewReference={props.onViewReference} />}
   </aside>;
 }
