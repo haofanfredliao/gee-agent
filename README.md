@@ -26,7 +26,17 @@ gcloud builds submit . --project=PROJECT_ID --region=asia-southeast1 \
   --substitutions=_IMAGE=asia-southeast1-docker.pkg.dev/PROJECT_ID/REPOSITORY/workbench:TAG
 ```
 
-Cloud Build 会在推送镜像前启动容器，检查健康接口、React 静态资源和未登录时的访问限制。镜像从环境变量读取 Google OAuth 配置，默认监听端口 8080，也接受 Cloud Run 注入的 `PORT`。首次部署时为运行环境配置云端回调和密钥。
+Cloud Build 会构建前端，在容器中运行后端回归，再检查健康接口、React 静态资源和未登录时的访问限制。镜像从环境变量读取 Google OAuth 配置，默认监听端口 8080，也接受 Cloud Run 注入的 `PORT`。
+
+### 测试站和试用站
+
+使用同一个镜像摘要的发布流程：
+
+1. Cloud Build 通过后，把镜像摘要部署到 `gee-agent-staging`。测试服务使用独立的 OAuth 回调、工作区和令牌加密密钥，空闲时可缩到零实例。
+2. 用测试账号在 staging 验证登录选项目、真实瓦片、SRTM 双区域统计和 CSV、以及同景换色。对本次改动触及的链路另选真任务，用实际输出判定通过。
+3. 验收后，将同一个镜像摘要部署到 `gee-agent-pilot`，并复查线上健康和登录入口。
+
+测试工作区使用容器内 SQLite，每次都可通过测试账号和资产 ID 重建。OAuth 客户端必须事先允许测试站的完整 `/api/auth/google/callback` 地址。
 
 
 ---

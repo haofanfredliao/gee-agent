@@ -3,6 +3,23 @@ steps:
     name: gcr.io/cloud-builders/docker
     args: [build, -t, '${_IMAGE}', .]
 
+  - id: test-workbench-backend
+    name: gcr.io/cloud-builders/docker
+    args:
+      - run
+      - --rm
+      - --network=none
+      - --env=WORKBENCH_AUTH_MODE=local
+      - --volume=/workspace/backend/tests:/app/backend/tests:ro
+      - --volume=/workspace/evaluation:/app/evaluation:ro
+      - '${_IMAGE}'
+      - python
+      - -m
+      - unittest
+      - discover
+      - -s
+      - backend/tests
+
   - id: smoke-test-workbench
     name: gcr.io/cloud-builders/docker
     entrypoint: bash

@@ -11,6 +11,10 @@
 !/backend/__init__.py
 !/backend/app/
 !/backend/app/**
+!/backend/tests/
+!/backend/tests/*.py
+!/evaluation/
+!/evaluation/legacy_recipe_ranking.py
 !/configs/
 /configs/*
 !/configs/models.yaml
