@@ -51,7 +51,7 @@ def details(run_id: str, store: WorkbenchStore = Depends(workbench_store)):
             raster = store.get_raster(ref.run_id, ref.artifact_id)
             if raster and raster.visualization:
                 layer.metadata.update(dataset=raster.dataset, bands=raster.visualization.get("bands", raster.bands),
-                                      visualization=raster.visualization)
+                                      visualization=raster.visualization, categorical=bool(raster.classes))
     run.outputs = summarize(run.model_dump()).outputs
     return run
 

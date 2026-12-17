@@ -2,7 +2,7 @@ import {useEffect, useRef, useState} from 'react';
 import {IconButton} from './Icon';
 import {copy} from './copy';
 import {PanelResize} from './PanelResize';
-import {RasterStyleEditor} from './RasterStyleEditor';
+import {RasterStyleEditor, isImageryLayer} from './RasterStyleEditor';
 import {api, ApiError, workspace, type Asset, type AssetDetail, type CatalogItem, type DrawingFeature, type DrawingLayer,
   type LayerTile, type MapLayer, type ProjectPage, type RasterStyleProfile, type Snapshot} from './api';
 
@@ -46,6 +46,8 @@ interface Props {
   onAttach: (asset: Asset) => void;
   onEdit: (asset: Asset, patch: {title?: string; saved?: boolean}) => Promise<void>;
   onLayer: (id: string) => void;
+  onLocateLayer: (layer: MapLayer) => void;
+  onLocateDrawing: (layer: DrawingLayer) => void;
   onLayerStyle: (id: string, response: LayerTile) => void;
   onLayerPreparation: (layer: MapLayer, failed?: boolean) => void;
   onToggleLayer: (id: string) => void;
@@ -59,6 +61,7 @@ export function AssetPanel(props: Props) {
   const {section, onSection: setSection, request} = props;
   const [renameDrawing, setRenameDrawing] = useState('');
   const [styleLayer, setStyleLayer] = useState('');
+  const [expandedLayer, setExpandedLayer] = useState(props.selectedLayer);
   const [drawingName, setDrawingName] = useState('');
   const [source, setSource] = useState<'library' | 'project' | 'catalog'>('library');
   const [query, setQuery] = useState('');
@@ -79,6 +82,14 @@ export function AssetPanel(props: Props) {
   const [rename, setRename] = useState('');
   const [notice, setNotice] = useState('');
   const selected = props.selected;
+
+  useEffect(() => {setExpandedLayer(props.selectedLayer);}, [props.selectedLayer]);
+
+  function toggleLayerPreview(id: string) {
+    props.onLayer(id);
+    setExpandedLayer(expandedLayer === id ? '' : id);
+    if (styleLayer === id) setStyleLayer('');
+  }
 
   function openFolder(parent = '', next?: string, refresh = false) {
     folderRequest.current?.abort();
@@ -160,7 +171,12 @@ export function AssetPanel(props: Props) {
           <div className={`layer-row drawing-label ${props.selectedLayer === layer.id ? 'selected' : ''}`}>
             <input type="checkbox" aria-label={`显示 ${layer.title}`} checked={layer.visible} onChange={() => props.onDrawingChange(layer.id, {visible: !layer.visible})} />
             <i className="layer-dot" style={{background: drawingColor(layer.colorIndex)}} />
-            <span className="grow"><strong>{layer.title}</strong><small>{drawingCounts(layer) || '空图层'}{props.target === layer.id && ' · 绘制目标'}</small></span>
+            <button type="button" className="plain grow layer-title" aria-expanded={expandedLayer === layer.id}
+              onClick={() => toggleLayerPreview(layer.id)}>
+              <strong>{layer.title}</strong><small>{drawingCounts(layer) || '空图层'}{props.target === layer.id && ' · 绘制目标'}</small>
+            </button>
+            <IconButton name="fit" label={`缩放至图层 · ${layer.title}`} disabled={!layer.features.length}
+              onClick={() => props.onLocateDrawing(layer)} />
             <IconButton name="edit" label={`重命名 ${layer.title}`} onClick={() => {setRenameDrawing(layer.id); setDrawingName(layer.title);}} />
             <IconButton name={layer.locked ? 'lock' : 'unlock'} label={`${layer.locked ? '解锁' : '锁定'} ${layer.title}`}
               aria-pressed={layer.locked} onClick={() => props.onDrawingChange(layer.id, {locked: !layer.locked})} />
@@ -179,8 +195,7 @@ export function AssetPanel(props: Props) {
             <input value={drawingName} maxLength={72} aria-label="绘图层名称" onChange={event => setDrawingName(event.target.value)} autoFocus />
             <button>保存</button><IconButton name="close" label="取消重命名" onClick={() => setRenameDrawing('')} />
           </form>}
-          {layer.features.length > 0 && <details className="drawing-layer" open={layer.features.some(item => item.id === props.selectedFeature) || undefined}>
-            <summary>要素</summary>
+          {expandedLayer === layer.id && layer.features.length > 0 && <div className="drawing-layer">
             <div className="drawing-content">
               {layer.features.map(item => <div key={item.id}><div className={`drawing-feature ${props.selectedFeature === item.id ? 'selected' : ''}`}>
                 <button className="plain grow" aria-label={`定位 ${item.name}`} onClick={() => props.onSelectDrawing(layer, item)}>{item.name}<small>{shapeNames[item.geometry.type]}</small></button>
@@ -204,7 +219,7 @@ export function AssetPanel(props: Props) {
                 <button disabled={!drawingName.trim()}>保存</button><IconButton name="close" label="取消重命名" onClick={() => setRenameDrawing('')} />
               </form>}</div>)}
             </div>
-          </details>}
+          </div>}
         </section>)}
       </section>
       {(['添加到地图的数据', '分析结果'] as const).map((label, group) => {
@@ -212,9 +227,13 @@ export function AssetPanel(props: Props) {
         return items.length > 0 && <section className="layer-group" key={label}>
           <div className="layer-heading"><h3>{label}</h3></div>
           {items.map(layer => {
-            const visual = layer.display?.visualization ?? layer.metadata?.visualization;
+            const metadata = layer.metadata;
+            const visual = layer.display?.visualization ?? metadata?.visualization;
             const legend = layer.display?.legend ?? layer.legend;
-            const categorical = layer.display?.mode === 'classes' || layer.display?.mode === 'contrast';
+            const categorical = layer.display?.mode === 'classes' || layer.display?.mode === 'contrast' ||
+              (!layer.display && layer.metadata?.categorical === true);
+            const imagery = isImageryLayer(layer);
+            const expanded = expandedLayer === layer.id;
             const entries = Object.entries(legend ?? {});
             if (!categorical && entries.every(([name]) => Number.isFinite(Number(name)))) {
               entries.sort(([first], [second]) => Number(first) - Number(second));
@@ -222,34 +241,40 @@ export function AssetPanel(props: Props) {
             return <div key={layer.id}>
             <div className={`layer-row ${props.selectedLayer === layer.id ? 'selected' : ''}`}>
               <input type="checkbox" aria-label={`显示 ${layer.title}`} checked={layer.visible} onChange={() => props.onToggleLayer(layer.id)} />
-              <button className="plain grow" onClick={() => props.onLayer(layer.id)}>{layer.title}</button>
+              <button type="button" className="plain grow layer-title" aria-expanded={expanded}
+                onClick={() => toggleLayerPreview(layer.id)}>{layer.title}</button>
+              <IconButton name="fit" label={`缩放至图层 · ${layer.title}`} disabled={!layer.bounds && !layer.asset}
+                onClick={() => props.onLocateLayer(layer)} />
               {layer.asset && <IconButton name="attach" label={copy.conversation.attachItem(layer.title)} onClick={() => props.onAttach(layer.asset!)} />}
-              {layer.styleUrl && <IconButton name="style" label={`样式 · ${layer.title}`} aria-expanded={styleLayer === layer.id}
-                onClick={() => {props.onLayer(layer.id); setStyleLayer(value => value === layer.id ? '' : layer.id);}} />}
+              {layer.styleUrl && <IconButton name={imagery ? 'bands' : 'style'}
+                label={`${imagery ? '波段显示' : '样式'} · ${layer.title}`} aria-expanded={styleLayer === layer.id}
+                onClick={() => {props.onLayer(layer.id); setExpandedLayer(layer.id); setStyleLayer(value => value === layer.id ? '' : layer.id);}} />}
               <IconButton name="close" label={`移除图层 ${layer.title}`} onClick={() => props.onRemoveLayer(layer.id)} />
             </div>
             {layer.styleUrl && styleLayer === layer.id && <RasterStyleEditor layer={layer} request={request} profiles={props.styleProfiles}
               onPrepare={failed => props.onLayerPreparation(layer, failed)}
               onApply={response => props.onLayerStyle(layer.id, response)} close={() => setStyleLayer('')} />}
-            {layer.metadata?.dataset && props.selectedLayer === layer.id && <dl className="preview-info layer-metadata">
-              <div><dt>数据集</dt><dd>{layer.metadata.dataset}</dd></div>
-              {Boolean(visual?.bands?.length || layer.metadata.bands?.length) &&
-                <div><dt>显示波段</dt><dd>{(visual?.bands ?? layer.metadata.bands)?.join(' · ')}</dd></div>}
+            {expanded && (metadata?.dataset || layer.bounds || layer.geojson) && <dl className="preview-info layer-metadata">
+              {metadata?.dataset && <div><dt>数据集</dt><dd>{metadata.dataset}</dd></div>}
+              {Boolean(visual?.bands?.length || metadata?.bands?.length) &&
+                <div><dt>显示波段</dt><dd>{(visual?.bands ?? metadata?.bands)?.join(' · ')}</dd></div>}
               {!categorical && visual?.min != null && visual?.max != null &&
                 <div><dt>拉伸范围</dt><dd>{[visual.min, visual.max]
                   .map(value => [value].flat().map(number => Number(number.toPrecision(4))).join(' / ')).join(' → ')} {layer.display?.unit}</dd></div>}
-              <div><dt>时段</dt><dd>{layer.metadata.periods?.join(' · ')}</dd></div>
-              {layer.metadata.processing?.length ? <div><dt>处理</dt><dd>{layer.metadata.processing.join(' · ')}</dd></div> : null}
-              {layer.metadata.event_match && <>
-                <div><dt>事件位置</dt><dd>{layer.metadata.event_match.coordinates.map(value => value.toFixed(5)).join(', ')}</dd></div>
-                <div><dt>连续观测</dt><dd>{layer.metadata.event_match.observed.join(' · ')}</dd></div>
-                <div><dt>{layer.metadata.event_match.metric}</dt><dd>{layer.metadata.event_match.values.map(value => Number(value.toPrecision(5))).join(' · ')} {layer.metadata.event_match.unit}</dd></div>
-                <div className="comparison-meta"><dt>对照影像</dt><dd>{layer.metadata.event_match.scene}</dd></div>
-                <div><dt>采集时间</dt><dd>{layer.metadata.event_match.acquired}</dd></div>
-                <div><dt>搜索范围</dt><dd>{layer.metadata.event_match.scope.name} · {layer.metadata.event_match.scope.from} 至 {layer.metadata.event_match.scope.until_exclusive}（不含）</dd></div>
+              {metadata?.periods?.length ? <div><dt>时段</dt><dd>{metadata.periods.join(' · ')}</dd></div> : null}
+              {metadata?.processing?.length ? <div><dt>处理</dt><dd>{metadata.processing.join(' · ')}</dd></div> : null}
+              {layer.geojson && <div><dt>要素数</dt><dd>{layer.geojson.features.length}</dd></div>}
+              {layer.bounds && <div><dt>范围</dt><dd>{layer.bounds.map(value => value.toFixed(4)).join(', ')}</dd></div>}
+              {metadata?.event_match && <>
+                <div><dt>事件位置</dt><dd>{metadata.event_match.coordinates.map(value => value.toFixed(5)).join(', ')}</dd></div>
+                <div><dt>连续观测</dt><dd>{metadata.event_match.observed.join(' · ')}</dd></div>
+                <div><dt>{metadata.event_match.metric}</dt><dd>{metadata.event_match.values.map(value => Number(value.toPrecision(5))).join(' · ')} {metadata.event_match.unit}</dd></div>
+                <div className="comparison-meta"><dt>对照影像</dt><dd>{metadata.event_match.scene}</dd></div>
+                <div><dt>采集时间</dt><dd>{metadata.event_match.acquired}</dd></div>
+                <div><dt>搜索范围</dt><dd>{metadata.event_match.scope.name} · {metadata.event_match.scope.from} 至 {metadata.event_match.scope.until_exclusive}（不含）</dd></div>
               </>}
             </dl>}
-            {entries.length > 0 && <details className="layer-legend" open={styleLayer === layer.id || undefined}>
+            {expanded && entries.length > 0 && <details className="layer-legend" open>
               <summary>图例{layer.display?.unit && `（${layer.display.unit}）`}</summary><div>
               {entries.map(([name, color]) => <span key={name}><i style={{background: color}} />{name}</span>)}
             </div></details>}

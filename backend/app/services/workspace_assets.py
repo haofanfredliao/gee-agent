@@ -370,7 +370,12 @@ def describe_asset(store, asset_id: str, map_only: bool = False) -> dict:
         def read():
             parts = asset_images(store, asset)
             image = parts[0][1]
-            return {**_image_metadata(image), "bounds": _bounds(image.geometry()),
+            if asset.ref == "legacy_evi":
+                from backend.app.services.annual_evi import DISTRICT_ASSET
+                extent = ee.FeatureCollection(DISTRICT_ASSET).geometry(1)
+            else:
+                extent = image.geometry()
+            return {**_image_metadata(image), "bounds": _bounds(extent),
                     "preview_period": parts[0][0], "periods": [period for period, _ in parts]}
         details.update(_previews.read((store.path, current_project(), asset_id), lambda: gee_read(read)))
         details["layer_url"] = f"/api/workbench/assets/{asset.id}/layer"

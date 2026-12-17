@@ -221,6 +221,7 @@ export interface Inspection {
 
 export interface LayerInfo {
   dataset?: string;
+  categorical?: boolean;
   bands?: string[];
   periods?: string[];
   processing?: string[];
@@ -254,10 +255,12 @@ export interface LayerTile {
 }
 
 export interface RasterStyleProfile {
+  kind: 'imagery' | 'continuous' | 'categorical';
   bands: string[];
   presets: Partial<Record<'true_color' | 'false_color', string[]>>;
   classBand?: string;
   classes: {value: number; label: string; color: string}[];
+  discoverClasses?: boolean;
   terrain: string[];
 }
 

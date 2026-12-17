@@ -1,5 +1,6 @@
 """Per-workspace map presentation for saved raster sources."""
 
+from colorsys import hsv_to_rgb
 from contextlib import closing
 from dataclasses import dataclass
 from itertools import cycle
@@ -16,7 +17,9 @@ from backend.app.models.analysis_plan import AnalysisInput, Band, RasterArtifact
 from backend.app.models.workbench import RasterOutputRef, TaskLayer, WorkbenchRun
 from backend.app.models.workspace_assets import AssetRecord
 from backend.app.services import analysis_engine as engine, public_catalog, raster_display, workspace_assets as assets
+from backend.app.services.annual_evi import LAND_USE_ASSET
 from backend.app.services.earth_engine import current_project
+from backend.app.services.lab2 import LAND_USE_NAMES
 from backend.app.services.read_cache import ReadCache
 
 PALETTES = {
@@ -26,9 +29,17 @@ PALETTES = {
     "heat": ["#181041", "#781e74", "#d44354", "#fa9a45", "#ffffb5"],
 }
 CONTRAST = ["#0072b2", "#e69f00", "#009e73", "#cc79a7", "#d55e00", "#56b4e9",
-            "#a0a0a0", "#6b3894", "#eecc40", "#69272c", "#95ca68", "#272727"]
+            "#a0a0a0", "#6b3894", "#eecc40", "#69272c", "#95ca68", "#272727",
+            "#f379bc", "#486e26", "#a8501e", "#032e92", "#6ee5cb", "#bd2b38",
+            "#bc9fda", "#00635d", "#fa8e68", "#9d734b", "#5c83ac", "#607008",
+            "#b658b4", "#b6d3ff", "#f9cfa1", "#45476c", "#62a206", "#f54c7a",
+            "#0cbabb", "#728a42"]
+CLASS_MODES = {"classes", "contrast"}
+MAX_DISCOVERED_CLASSES = 64
+MAX_CLASS_PIXELS = 40_000_000
 _profiles = ReadCache(ttl=120, max_entries=128)
 _styled_maps = ReadCache(ttl=1200, max_entries=32)
+_unique_values = ReadCache(ttl=1200, max_entries=64)
 StyleMode = Literal["original", "gray", "terrain", "sequential", "heat", "classes", "contrast",
                     "true_color", "false_color", "rgb"]
 
@@ -151,11 +162,27 @@ def _rgb(rows, bands):
     return presets
 
 
+def _class_colors(count):
+    colors = CONTRAST[:count]
+    index = 0
+    while len(colors) < count:
+        hue = (index * 0.61803398875) % 1
+        rgb = hsv_to_rgb(hue, (.64, .82)[index % 2], (.67, .88, .98)[index % 3])
+        color = "#" + "".join(f"{round(channel * 255):02x}" for channel in rgb)
+        if color not in colors:
+            colors.append(color)
+        index += 1
+    return colors
+
+
 def _classes(source, rows, bands):
     if source.artifact and source.artifact.classes:
         colors = (source.artifact.visualization or {}).get("palette") or CONTRAST
         return bands[0], [{"value": index, "label": str(code), "color": color}
                           for (index, code), color in zip(enumerate(source.artifact.classes), cycle(colors))]
+    if source.dataset == LAND_USE_ASSET and bands:
+        return bands[0], [{"value": code, "label": f"{code} · {label}", "color": color}
+                          for (code, label), color in zip(LAND_USE_NAMES.items(), _class_colors(len(LAND_USE_NAMES)))]
     for name in bands:
         for row in rows:
             if row.get("name") != name:
@@ -163,11 +190,12 @@ def _classes(source, rows, bands):
             values = [entry for entry in row.get("gee:classes", []) if type(entry.get("value")) is int]
             if values:
                 items = []
-                for index, entry in enumerate(sorted(values, key=lambda item: item["value"])):
+                values.sort(key=lambda item: item["value"])
+                for entry, fallback in zip(values, _class_colors(len(values))):
                     color = str(entry.get("color", "")).lstrip("#")
                     label = str(entry.get("description", "")).strip()
                     items.append({"value": entry["value"], "label": f'{entry["value"]} · {label}' if label else str(entry["value"]),
-                                  "color": f"#{color}" if re.fullmatch(r"[a-fA-F0-9]{6}", color) else CONTRAST[index % len(CONTRAST)]})
+                                  "color": f"#{color}" if re.fullmatch(r"[a-fA-F0-9]{6}", color) else fallback})
                 return name, items
     return None, []
 
@@ -180,13 +208,19 @@ def _profile(store, source):
     doc = _catalog_data(source)
     rows = doc.get("summaries", {}).get("eo:bands", [])
     bands = _bands(store, source, rows)
-    class_band, categories = _classes(source, rows, bands)
+    shown = (source.artifact.visualization or {}).get("bands", source.artifact.bands) if source.artifact else bands[:1]
+    class_band, categories = _classes(source, rows, shown[:1]) if len(shown) != 3 else (None, [])
     units = {band["name"]: band["gee:units"] for band in rows if band.get("gee:units") and band["name"] in bands
              and (float(band.get("gee:scale", 1)) == 1 and float(band.get("gee:offset", 0)) == 0 or
                   source.target and source.target.scene)}
     terrain = [band for band in bands if re.search(r"elevation|^dem$", band, re.I)]
-    return {"bands": bands, "presets": _rgb(rows, bands), "classBand": class_band, "classes": categories,
-            "units": units, "terrain": terrain}
+    presets = _rgb(rows, bands)
+    rgb = len(shown) == 3 or presets or (not doc and len(bands) >= 3)
+    kind = "categorical" if categories else "imagery" if rgb else "continuous"
+    discover = bool(not categories and not terrain and len(bands) == 1
+                    and source.asset and source.asset.ref == "gee" and source.asset.kind == "raster")
+    return {"kind": kind, "bands": bands, "presets": presets, "classBand": class_band, "classes": categories,
+            "units": units, "terrain": terrain, "discoverClasses": discover}
 
 
 def _table(db):
@@ -234,16 +268,18 @@ def saved_display(store, source_id):
 
 
 def default_class_style(store, asset):
-    if asset.origin != "catalog" or asset.ref != "gee" or len(asset.metadata.get("bands", [])) != 1:
+    if asset.ref != "gee" or (asset.gee_id != LAND_USE_ASSET and
+                               (asset.origin != "catalog" or len(asset.metadata.get("bands", [])) != 1)):
         return
     source_id = asset_url(asset.id)
-    if _read(store, source_id)[1]:
+    _, saved = _read(store, source_id)
+    if saved and saved["mode"] in CLASS_MODES:
         return
     source = Source(source_id, asset=asset)
     info = profile(store, source)
     if info["classes"]:
         try:
-            apply(store, source, StyleRequest(mode="classes"), info=info, initial=True)
+            apply(store, source, StyleRequest(mode="classes"), info=info, initial=not saved)
         except WorkflowError:
             pass
 
@@ -282,27 +318,59 @@ def _ranges(store, source, bands, common_stretch):
     return ([min(lows)] * len(bands), [max(highs)] * len(bands)) if common_stretch else (lows, highs)
 
 
+def _discover_classes(store, source, band):
+    def read():
+        image = source.image(store, [band]).select(band)
+        if image.bandTypes().getInfo()[band]["precision"] != "int":
+            raise WorkflowError("style_classes_required", "按唯一值显示需要整数编码的单波段栅格。")
+        projection = image.projection()
+        statistics = image.reduceRegion(ee.Reducer.frequencyHistogram().unweighted(), image.geometry(),
+                                        projection.nominalScale(), projection, maxPixels=MAX_CLASS_PIXELS, tileScale=4)
+        try:
+            values = ee.Dictionary(statistics.get(band, {})).keys().slice(0, MAX_DISCOVERED_CLASSES + 1).getInfo()
+        except ee.EEException as exc:
+            if "Too many pixels" in str(exc):
+                raise WorkflowError("style_classes_extent", "图层范围过大，无法在原始分辨率读取唯一值。") from exc
+            raise
+        if not 0 < len(values) <= MAX_DISCOVERED_CLASSES:
+            raise WorkflowError("style_classes_required", f"唯一值样式支持 1 到 {MAX_DISCOVERED_CLASSES} 个编码。")
+        return sorted(int(float(value)) for value in values)
+
+    values = _unique_values.read((store.path, current_project(), source.id, band), lambda: assets.gee_read(read))
+    return [{"value": value, "label": str(value), "color": color}
+            for value, color in zip(values, _class_colors(len(values)))]
+
+
 def apply(store, source, request: StyleRequest, *, info=None, initial=False):
     version = uuid4().hex
     if request.mode == "original":
-        _save(store, source.id, version, {"mode": "original"})
-        return current(store, source.id, source.tile_url)
+        info = info or profile(store, source)
+        if info["classes"]:
+            request = StyleRequest(mode="classes")
+        else:
+            _save(store, source.id, version, {"mode": "original"})
+            return current(store, source.id, source.tile_url)
 
     info = info or profile(store, source)
     bands = request.bands
     values = []
     unit = ""
-    if request.mode in {"classes", "contrast"}:
+    if request.mode in CLASS_MODES:
         classes = info["classes"]
+        class_band = info["classBand"]
+        if not classes and info.get("discoverClasses"):
+            class_band = info["bands"][0]
+            classes = _discover_classes(store, source, class_band)
         if not classes:
             raise WorkflowError("style_classes_required", "该影像没有可核对的分类编码。")
-        colors = [category["color"] for category in classes] if request.mode == "classes" else [
-            color for _, color in zip(classes, cycle(CONTRAST))]
+        colors = [category["color"] for category in classes] if request.mode == "classes" else _class_colors(len(classes))
         values = [item["value"] for item in classes]
-        visualization = {"bands": [info["classBand"]], "min": [0], "max": [max(1, len(values) - 1)],
+        visualization = {"bands": [class_band], "min": [0], "max": [max(1, len(values) - 1)],
                          "palette": colors if len(colors) > 1 else colors * 2}
         legend = {category["label"]: color for category, color in zip(classes, colors)}
     else:
+        if info["classes"]:
+            raise WorkflowError("style_categories_required", "分类栅格请使用唯一值样式。")
         if request.mode in {"true_color", "false_color"}:
             bands = info["presets"].get(request.mode, [])
         if not bands or not set(bands) <= set(info["bands"]):

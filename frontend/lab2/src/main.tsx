@@ -8,7 +8,7 @@ import {Icon, IconButton} from './Icon';
 import {LayerProgressPopover, preparation, type LayerProgress} from './LayerProgress';
 import {Figure, suggestChart, type PlotView} from './Charts';
 import {basemapKey, basemapOptions, preferredBasemap, WorkspaceMap, type BaseMap, type MapMode} from './Map';
-import {drawingCounts, drawingId, drawingKey, geometryBounds, readDrawings, shapeNames} from './drawings';
+import {drawingCounts, drawingId, drawingKey, geoJsonBounds, geometryBounds, readDrawings, shapeNames} from './drawings';
 import {api as request, ApiError, scopedUrl, assetUrl, runsUrl, workspace, type Asset, type AssetDetail, type Bbox, type GeometryInput,
         type AnalysisSource, type ComposerReference, type DrawingFeature, type DrawingLayer,
         type Inspection, type LayerTile, type MapLayer, type NewAsset, type PlaceChoice, type ProjectPage,
@@ -282,7 +282,7 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
           let entry: MapLayer;
           if (layer.kind === 'points') {
             const geojson = await api<GeoJSON.FeatureCollection>(layer.url, undefined, request.signal);
-            entry = {id, title: layer.title, visible, geojson};
+            entry = {id, title: layer.title, visible, geojson, bounds: geoJsonBounds(geojson)};
             if (run.sample_run_id) {
               void api<Asset>(`${workspace}/assets`, {ref: 'run_points', run_id: run.sample_run_id, save: false},
                 request.signal).then(asset => setLayers(old => old.map(item => item.id === id ? {...item, asset} : item)))
@@ -397,7 +397,17 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   }
 
   function locate(asset: AssetDetail) {
-    focusBounds(asset.bounds ?? (asset.geometry ? geometryBounds([asset.geometry]) : undefined));
+    focusBounds(asset.bounds ?? (asset.geometry ? geometryBounds([asset.geometry]) :
+      asset.geojson ? geoJsonBounds(asset.geojson) : undefined));
+  }
+
+  function locateLayer(layer: MapLayer) {
+    if (layer.bounds) {focusBounds(layer.bounds); return;}
+    if (!layer.asset) return;
+    void api<AssetDetail>(assetUrl(layer.asset.id)).then(asset => {
+      if (!asset.bounds && !asset.geometry && !asset.geojson) {toast('这个图层暂无可定位的范围。'); return;}
+      locate(asset);
+    }).catch(error => toast(getError(error)));
   }
 
   function selectDrawing(layer: DrawingLayer, feature: DrawingFeature) {
@@ -448,7 +458,9 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   async function loadAssetLayer(asset: AssetDetail, signal?: AbortSignal): Promise<MapLayer> {
     const value = asset.layer_url ? await api<LayerTile>(asset.layer_url, undefined, signal) : undefined;
     return {id: asset.id, title: asset.title, visible: true, asset, tile: value?.tile_url ? url(value.tile_url) : undefined,
-      styleUrl: value?.style_url, display: value?.display, geojson: asset.geojson, geometry: asset.geometry ?? undefined, bounds: asset.bounds,
+      styleUrl: value?.style_url, display: value?.display, geojson: asset.geojson, geometry: asset.geometry ?? undefined,
+      bounds: asset.bounds ?? (asset.geojson ? geoJsonBounds(asset.geojson) :
+        asset.geometry ? geometryBounds([asset.geometry]) : undefined),
       metadata: value?.style_url ? {dataset: asset.gee_id ?? asset.title, bands: asset.bands?.slice(0, 1), periods: asset.periods} : undefined};
   }
 
@@ -750,7 +762,8 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
         loading={reading} onSelect={preview} onRemote={preview} onClosePreview={closePreview}
         onRemoteAttach={id => void saveAsset({ref: 'gee', gee_id: id, save: false}).then(attach).catch(e => toast(getError(e)))}
         onAddLayer={addLayer} onFocus={locate} onTable={openTable}
-        onAttach={attach} onEdit={editAsset} onLayer={setActiveLayer}
+        onAttach={attach} onEdit={editAsset} onLayer={setActiveLayer} onLocateLayer={locateLayer}
+        onLocateDrawing={layer => focusBounds(geometryBounds(layer.features.map(item => item.geometry)))}
         onLayerPreparation={(layer, failed) => reportLayer(layer.id, preparation(layer.title, failed ? 'failed' : undefined))}
         onLayerStyle={(id, response) => {
           const tile = url(response.tile_url);

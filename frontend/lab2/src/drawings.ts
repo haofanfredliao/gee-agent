@@ -34,6 +34,28 @@ export function geometryBounds(shapes: GeometryInput[]): Bbox | undefined {
   return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
 }
 
+export function geoJsonBounds(data: GeoJSON.FeatureCollection): Bbox | undefined {
+  const bounds: Bbox = [Infinity, Infinity, -Infinity, -Infinity];
+  function visitCoordinates(coordinates: GeoJSON.Position | unknown[]) {
+    if (typeof coordinates[0] === 'number' && typeof coordinates[1] === 'number') {
+      const [lon, lat] = coordinates;
+      if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
+      bounds[0] = Math.min(bounds[0], lon);
+      bounds[1] = Math.min(bounds[1], lat);
+      bounds[2] = Math.max(bounds[2], lon);
+      bounds[3] = Math.max(bounds[3], lat);
+    } else for (const part of coordinates) {
+      if (Array.isArray(part)) visitCoordinates(part);
+    }
+  }
+  function visit(geometry: GeoJSON.Geometry | null) {
+    if (geometry?.type === 'GeometryCollection') geometry.geometries.forEach(visit);
+    else if (geometry) visitCoordinates(geometry.coordinates);
+  }
+  data.features.forEach(feature => visit(feature.geometry));
+  return bounds.every(Number.isFinite) ? bounds : undefined;
+}
+
 export function drawingCounts(layer: DrawingLayer) {
   return Object.entries(shapeNames).flatMap(([type, label]) => {
     const count = layer.features.filter(item => item.geometry.type === type).length;

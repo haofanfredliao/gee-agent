@@ -8,6 +8,7 @@ from unittest.mock import patch
 from backend.app.agents import workbench
 from backend.app.models.analysis_plan import RasterArtifact
 from backend.app.models.workbench import RasterOutputRef, TaskLayer, WorkbenchRequest, WorkbenchRun
+from backend.app.models.workspace_assets import AssetRecord
 from backend.app.services import layer_styles, raster_display
 from backend.app.services.workbench_store import WorkbenchStore
 
@@ -80,6 +81,33 @@ class RasterDisplayTest(TestCase):
         self.assertEqual(result["display"]["values"], [10, 40, 95])
         self.assertEqual(list(result["display"]["legend"]), ["10", "40", "95"])
         self.assertEqual(result["display"]["visualization"]["max"], [2])
+
+    def test_course_asset_uses_named_categories_and_replaces_a_saved_gray_ramp(self):
+        asset = AssetRecord(id="e" * 24, ref="gee", kind="raster", origin="shared", title="Land use",
+                            gee_id=layer_styles.LAND_USE_ASSET, created_at="2026-01-01T00:00:00Z",
+                            metadata={"bands": ["b1"]})
+        source = layer_styles.Source(layer_styles.asset_url(asset.id), asset=asset)
+        layer_styles._save(self.store, source.id, "old", {"mode": "gray"})
+        with patch.object(layer_styles.assets, "gee_read"):
+            layer_styles.default_class_style(self.store, asset)
+            result = layer_styles.current(self.store, source.id, source.tile_url)
+            self.assertEqual(result["display"]["mode"], "classes")
+            self.assertEqual(len(set(result["display"]["legend"].values())), len(layer_styles.LAND_USE_NAMES))
+            self.assertNotIn(0, result["display"]["values"])
+            self.assertIn("71 · Woodland", result["display"]["legend"])
+
+    def test_rgb_scene_with_an_auxiliary_class_band_keeps_imagery_controls(self):
+        _, ref = self.published("a" * 32)
+        source = layer_styles.source_for(self.store, ref.url)
+        source.artifact.visualization["bands"] = ["red", "green", "blue"]
+        doc = {"summaries": {"eo:bands": [
+            {"name": "quality", "gee:classes": [{"value": 1, "color": "445566"}]},
+        ]}}
+        with (patch.object(layer_styles, "_catalog_data", return_value=doc),
+              patch.object(layer_styles, "_bands", return_value=["red", "green", "blue", "quality"])):
+            info = layer_styles._profile(self.store, source)
+        self.assertEqual(info["kind"], "imagery")
+        self.assertEqual(info["classes"], [])
 
     def test_new_display_supersedes_old_in_conversation_but_preserves_history(self):
         previous, old = self.published("a" * 32)

@@ -4,9 +4,24 @@ import {IconButton} from './Icon';
 
 const styleLabels: Record<StyleMode, string> = {
   original: '原始显示', gray: '灰度', terrain: '地形色带', sequential: '顺序色带', heat: '热力色带',
-  classes: '类别原色', contrast: '高对比分类', true_color: '真彩色', false_color: '近红外伪彩色', rgb: '自选 RGB',
+  classes: '唯一值', contrast: '唯一值 · 高对比', true_color: '真彩色', false_color: '近红外伪彩色', rgb: '自选 RGB',
 };
 const isSingleBand = (mode: StyleMode) => ['gray', 'terrain', 'sequential', 'heat'].includes(mode);
+
+export function isImageryLayer(layer: MapLayer) {
+  if (layer.metadata?.categorical || layer.display?.mode === 'classes' || layer.display?.mode === 'contrast') return false;
+  return [layer.display?.visualization.bands, layer.metadata?.visualization?.bands,
+    layer.metadata?.bands].some(bands => (bands?.length ?? 0) >= 3);
+}
+
+function availableModes(info: RasterStyleProfile): StyleMode[] {
+  if (info.kind === 'categorical') return ['classes', 'contrast'];
+  if (info.kind === 'imagery') return ['original', ...(info.presets.true_color ? ['true_color'] as const : []),
+    ...(info.presets.false_color ? ['false_color'] as const : []), 'rgb'];
+  if (info.terrain.length) return ['original', 'terrain', 'gray', 'sequential'];
+  return ['original', 'gray', 'sequential', 'heat',
+    ...(info.discoverClasses ? ['classes', 'contrast'] as const : [])];
+}
 
 export function RasterStyleEditor({layer, request, profiles, onPrepare, onApply, close}: {
   layer: MapLayer; request: typeof api; profiles: Map<string, Snapshot<RasterStyleProfile>>;
@@ -17,7 +32,7 @@ export function RasterStyleEditor({layer, request, profiles, onPrepare, onApply,
   const cache = profiles.get(endpoint);
   const known = cache && cache.until > Date.now() ? cache.value : undefined;
   const [info, setInfo] = useState(known);
-  const [mode, setMode] = useState<StyleMode>(layer.display?.mode ?? 'original');
+  const [choice, setMode] = useState<StyleMode>(layer.display?.mode ?? 'original');
   const [band, setBand] = useState(layer.display?.visualization.bands?.[0] ?? known?.bands[0] ?? layer.metadata?.bands?.[0] ?? '');
   const [rgb, setRgb] = useState<string[]>(layer.display?.visualization.bands?.slice(0, 3) ??
     known?.presets.true_color ?? known?.bands.slice(0, 3) ?? []);
@@ -42,18 +57,14 @@ export function RasterStyleEditor({layer, request, profiles, onPrepare, onApply,
     return () => controller.abort();
   }, [endpoint, retry]);
 
-  const modes: StyleMode[] = ['original'];
-  if (info?.classes.length) modes.push('classes', 'contrast');
-  if (info?.bands.length) modes.push('gray', 'sequential', 'heat');
-  if (info?.terrain.length) modes.splice(modes.indexOf('gray'), 0, 'terrain');
-  if (info?.presets.true_color) modes.push('true_color');
-  if (info?.presets.false_color) modes.push('false_color');
-  if ((info?.bands.length ?? 0) >= 3) modes.push('rgb');
+  const modes = info ? availableModes(info) : [];
+  const mode = modes.includes(choice) ? choice : modes[0] ?? 'original';
+  const imagery = info ? info.kind === 'imagery' : isImageryLayer(layer);
   const rangeAllowed = isSingleBand(mode) || mode === 'rgb' || mode === 'true_color' || mode === 'false_color';
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    const range = Boolean(minimum.trim() || maximum.trim());
+    const range = rangeAllowed && Boolean(minimum.trim() || maximum.trim());
     const low = Number(minimum), high = Number(maximum);
     if (range && (!minimum.trim() || !maximum.trim() || !Number.isFinite(low) || !Number.isFinite(high) || low >= high)) {
       setError('请输入有效范围，最小值须小于最大值。');
@@ -77,15 +88,17 @@ export function RasterStyleEditor({layer, request, profiles, onPrepare, onApply,
     finally {setBusy(false);}
   }
 
-  return <form className="raster-style" aria-label={`样式 · ${layer.title}`} onSubmit={event => void submit(event)}>
-    <header><strong>栅格样式</strong><IconButton name="close" label="关闭样式" onClick={close} /></header>
+  return <form className="raster-style" aria-label={`${imagery ? '波段显示' : '样式'} · ${layer.title}`} onSubmit={event => void submit(event)}>
+    <header><strong>{imagery ? '影像波段' : '栅格样式'}</strong><IconButton name="close" label="关闭样式" onClick={close} /></header>
     {!info && !error && <p className="small muted" role="status">正在读取可用样式…</p>}
     {info && <fieldset disabled={busy}>
-      <label>显示方式<select value={mode} onChange={event => {
+      <label>{imagery ? '波段组合' : '显示方式'}<select value={mode} onChange={event => {
         const value = event.target.value as StyleMode;
         if (value === 'terrain' && !info.terrain.includes(band)) setBand(info.terrain[0]);
         setMode(value); setMinimum(''); setMaximum(''); setError('');
       }}>{modes.map(value => <option key={value} value={value}>{styleLabels[value]}</option>)}</select></label>
+      {info.discoverClasses && (mode === 'classes' || mode === 'contrast') &&
+        <p className="small muted">读取整数编码，图例按实际值显示。</p>}
       {isSingleBand(mode) && <label>波段<select value={band} onChange={event => setBand(event.target.value)}>
         {(mode === 'terrain' ? info.terrain : info.bands).map(value => <option key={value}>{value}</option>)}
       </select></label>}
@@ -97,7 +110,7 @@ export function RasterStyleEditor({layer, request, profiles, onPrepare, onApply,
         <label>最小值<input type="number" step="any" value={minimum} onChange={event => setMinimum(event.target.value)} placeholder="自动" /></label>
         <label>最大值<input type="number" step="any" value={maximum} onChange={event => setMaximum(event.target.value)} placeholder="自动" /></label>
       </div>}
-      <button className="primary" type="submit">{busy ? '应用中…' : '应用样式'}</button>
+      <button className="primary" type="submit">{busy ? '应用中…' : imagery ? '应用波段' : '应用样式'}</button>
     </fieldset>}
     {error && <p className="error small" role="alert">{error}
       {!info && <button type="button" onClick={() => {setError(''); setRetry(value => value + 1);}}>重试</button>}
