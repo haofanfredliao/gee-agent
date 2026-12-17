@@ -366,20 +366,26 @@ def _transform(args: TransformStep, raster: Raster) -> Raster:
     if args.index in raster.bands:
         return raster
     dataset = _raster_profile(raster)
+    method = f"派生 {args.index}"
     if args.index == "slope":
         _bands(["elevation"], raster.bands, dataset)
         parts = [(label, image.addBands(ee.Terrain.slope(image.select("elevation")))) for label, image in raster.parts]
     else:
         required = {"NDVI": ["nir", "red"], "NDWI": ["green", "nir"], "EVI": ["nir", "red", "blue"]}[args.index]
         bands = _bands(required, raster.bands, dataset)
-        expression = "2.5 * (a - b) / (a + 6 * b - 7.5 * c + 1)" if args.index == "EVI" else "(a - b) / (a + b)"
+        if args.index != "EVI":
+            method += "（掩膜负反射率及零分母）"
         parts = []
         for label, image in raster.parts:
-            values = {key: image.select(band) for key, band in zip(("a", "b", "c"), bands)}
-            derived = image.expression(expression, values).rename(args.index)
-            parts.append((label, image.addBands(derived)))
+            if args.index == "EVI":
+                values = {key: image.select(band) for key, band in zip(("a", "b", "c"), bands)}
+                derived = image.expression("2.5 * (a - b) / (a + 6 * b - 7.5 * c + 1)", values)
+            else:
+                total = image.select(bands[0]).add(image.select(bands[1]))
+                derived = image.normalizedDifference(list(bands)).updateMask(total.gt(0))
+            parts.append((label, image.addBands(derived.rename(args.index))))
     return replace(raster, bands=(*raster.bands, args.index), parts=tuple(parts),
-                   processing=(*raster.processing, f"派生 {args.index}"))
+                   processing=(*raster.processing, method))
 
 
 def _statistics(args: StatsStep, raster: Raster, regions: tuple[Region, ...], store=None) -> TableData:
