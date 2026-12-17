@@ -423,6 +423,29 @@ def _missing_plan_deliverables(plan: AnalysisPlan | None, message: str) -> list[
     return missing
 
 
+def _monthly_lookback(message: str) -> int | None:
+    clauses = re.split(r"[。！？；，,;?!\n]|然后|并且|同时|\b(?:and then|and (?=plot|draw|chart))\b", message, flags=re.I)
+    chart_clauses = [clause for clause in clauses if _explicit_request(_CHART_REQUEST, clause)]
+    if chart_clauses:
+        message = " ".join(chart_clauses)
+    if re.search(r"(?:19|20)\d{2}|逐年|按年|按周|逐周|逐日|逐景|每天|每景|\b(?:weekly|daily|yearly|annual|per scene)\b", message, re.I):
+        return None
+    chinese_ranges = re.findall(r"(?:过去的?|最近|近)\s*(\d+|[一二两三四五六七八九十半])\s*(年|个?月)", message)
+    if len(chinese_ranges) == 1:
+        amount, unit = chinese_ranges[0]
+        chinese = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+        if amount == "半":
+            return 6 if unit == "年" else None
+        months = (int(amount) if amount.isdigit() else chinese[amount]) * (12 if unit == "年" else 1)
+        return months if 1 <= months <= 72 else None
+    english_ranges = re.findall(r"\b(?:past|last)\s+(?:(\d+)\s+)?(months?|years?)\b", message, re.I)
+    if len(english_ranges) == 1:
+        amount, unit = english_ranges[0]
+        months = int(amount or 1) * (12 if unit.casefold().startswith("year") else 1)
+        return months if 1 <= months <= 72 else None
+    return None
+
+
 def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, current_sample=None, raster_run=None):
     full = os.getenv("GEE_WORKBENCH_FULL_SCHEMA") == "1"
     if details.get("map_layers"):
@@ -690,6 +713,8 @@ def _authorize_plan(plan: AnalysisPlan, run: WorkbenchRun, *, store=None, curren
     )
     authorized = plan.model_copy(update={"regions": [_authorize_region(region, run, previous=previous,
                                                                          named_boundary=named_boundary) for region in plan.regions]})
+    if plan.chart == "line" and (months := _monthly_lookback(run.message)):
+        authorized = analysis_engine.bind_monthly_lookback(authorized, months)
     return analysis_engine.complete_derived_inputs(authorized)
 
 

@@ -185,6 +185,28 @@ def complete_derived_inputs(plan: AnalysisPlan) -> AnalysisPlan:
     return plan.model_copy(update={"steps": list(steps.values())})
 
 
+def bind_monthly_lookback(plan: AnalysisPlan, months: int) -> AnalysisPlan:
+    steps = {step.id: step for step in plan.steps}
+
+    def source_of(step):
+        source = steps[step.raster]
+        while isinstance(source, TransformStep):
+            source = steps[source.raster]
+        return source.id
+
+    sources = {source_of(step) for step in plan.steps if isinstance(step, StatsStep)}
+    if len(sources) != 1:
+        return plan
+    source = steps[next(iter(sources))]
+    if not isinstance(source, RasterStep):
+        return plan
+    if any(isinstance(step, ShowRasterStep) and source_of(step) == source.id for step in plan.steps):
+        raise WorkflowError("plan_invalid", "Use separate raster sources for a single map image and a monthly chart.")
+    steps[source.id] = source.model_copy(update={"start": None, "end": None, "date_policy": None,
+                                                "lookback_months": months, "period": "monthly"})
+    return plan.model_copy(update={"steps": list(steps.values())})
+
+
 def _geometry(region: Region, store=None) -> ee.Geometry:
     if region.asset:
         return assets.asset_geometry(assets.asset_get(store, region.asset), region.feature)

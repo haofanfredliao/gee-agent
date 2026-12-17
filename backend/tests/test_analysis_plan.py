@@ -91,7 +91,7 @@ class AnalysisPlanTest(unittest.TestCase):
         map_only = MapPlan(regions=[region], steps=[raster, display])
         combined = AnalysisPlan(regions=[region], chart="line", steps=[
             raster, display,
-            {**raster, "id": "monthly", "bands": ["B3"], "date_policy": None, "lookback_months": 6,
+            {**raster, "id": "monthly", "bands": ["B3"], "date_policy": None, "start": "2025-08-01", "end": "2026-02-01",
              "period": "monthly"},
             {"id": "water", "op": "derive", "raster": "monthly", "index": "NDWI"},
             {"id": "stats", "op": "stats", "raster": "water", "bands": ["NDWI"], "metrics": ["mean"], "scale": 20},
@@ -108,6 +108,8 @@ class AnalysisPlanTest(unittest.TestCase):
         self.assertEqual([*choose.call_args.args[0]], ["execute_analysis_plan"])
         self.assertEqual(execute.call_args.args[1].chart, "line")
         self.assertEqual(execute.call_args.args[1].steps[2].bands, ["B3", "B8"])
+        self.assertEqual(execute.call_args.args[1].steps[2].lookback_months, 6)
+        self.assertIsNone(execute.call_args.args[1].steps[2].start)
         execute.assert_called_once()
 
     def test_calendar_months_preserve_relative_and_partial_boundaries(self):
