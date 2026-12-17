@@ -17,16 +17,16 @@ from backend.app.models.analysis_plan import (
     AnalysisPlan, AnalysisStep, AnnualEviStep, AssetRasterStep, AssetTableStep, AssessStep, ClassifyStep, FeaturesStep, ReadPointStep,
     GroupStatsStep, ImportPointsStep, PointsStep,
     MapPlan, RasterArtifact, RasterPartRecord, RasterStep, Region, ReuseRasterStep, SampleRasterPointsStep, ShowRasterStep, StatsStep, TrainStep,
-    TransformStep, dependencies,
+    SelectZoneStep, StratifiedSampleStep, TransformStep, ZonalClassStatsStep, dependencies,
 )
 from backend.app.models.lab2 import AnnualEviProduct, AnnualEviSpec
 from backend.app.models.workbench import ClassificationQuality, ClassSupport, PointsArtifact, TaskLayer, WorkbenchRun
-from backend.app.services import lab2, region_resolution, workspace_assets as assets
+from backend.app.services import lab2, region_resolution, workspace_assets as assets, zonal_sampling
 from backend.app.services.analysis_quality import assess_quality
 from backend.app.services.annual_evi import DISTRICT_ASSET, LAND_USE_ASSET, RECIPE, _annual_image
 from backend.app.services.earth_engine import current_project, initialize_gee, submit_with_earth_context
 from backend.app.services.grouped_raster import grouped_mean_counts, rows_from_groups
-from backend.app.services.label_points import import_labels
+from backend.app.services.label_points import SampleCounts, import_labels
 from backend.app.services.read_cache import ReadCache
 from backend.app.services.workbench_store import WorkbenchStore
 
@@ -64,6 +64,8 @@ TITLES = {
     "train_rf": "训练随机森林", "classify": "生成分类图层", "assess": "用留出样本评估",
     "asset_raster": "读取已引用的影像", "asset_table": "读取已保存的统计表", "read_point": "查询指定位置的图层值",
     "sample_raster_points": "按点采样栅格像元",
+    "zonal_class_stats": "逐要素统计面积和地类数", "select_zone": "排序并选定研究区",
+    "stratified_sample": "分层抽样并划分训练集与留出集",
     "show_raster": "生成地图图层",
     "annual_evi": "生成或复用年度 EVI", "group_stats": "按分类栅格计算分组统计", "import_points": "导入地类标签点",
 }
@@ -98,6 +100,7 @@ class Raster:
 class SamplePoints:
     source: WorkbenchRun
     artifact: PointsArtifact
+    counts: tuple[SampleCounts, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -209,7 +212,12 @@ def bind_monthly_lookback(plan: AnalysisPlan, months: int) -> AnalysisPlan:
 
 def _geometry(region: Region, store=None) -> ee.Geometry:
     if region.asset:
-        return assets.asset_geometry(assets.asset_get(store, region.asset), region.feature)
+        asset = assets.asset_get(store, region.asset)
+        if region.cloud_feature:
+            if asset.ref != "gee" or asset.kind != "vector":
+                raise WorkflowError("asset_region_required", "请选择已引用的 Earth Engine 矢量资产。")
+            return ee.FeatureCollection(asset.gee_id).filter(ee.Filter.eq("system:index", region.cloud_feature)).geometry(1)
+        return assets.asset_geometry(asset, region.feature)
     if region.bbox:
         return ee.Geometry.Rectangle(list(region.bbox), geodesic=False)
     district = region.district
@@ -800,7 +808,10 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
 
     has_raster_point_sampling = any(isinstance(step, SampleRasterPointsStep) for step in plan.steps)
     has_area_output = any(isinstance(step, (StatsStep, GroupStatsStep, ClassifyStep)) for step in plan.steps)
-    if not regions and (not has_raster_point_sampling or has_area_output):
+    zone_assets = dict.fromkeys(step.zones for step in plan.steps if isinstance(step, ZonalClassStatsStep))
+    if not regions and zone_assets:
+        regions = tuple(Region(name=reference(asset_id).title[:80], asset=asset_id) for asset_id in zone_assets)
+    elif not regions and (not has_raster_point_sampling or has_area_output):
         regions = tuple(Region(name=item.title[:80], asset=item.id) for item in attached.values()
                         if (not item.drawing and item.kind in {"region", "vector"}) or
                         (assets.drawing_features(item, "polygon", "rectangle") and
@@ -815,8 +826,9 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
         used_names.add(name)
         expanded.append(region.model_copy(update={"name": name}))
     regions = tuple(expanded)
-    if len(regions) > 20:
-        raise WorkflowError("region_required", "一次最多统计 20 个研究区，请选择一个较小的范围。")
+    max_regions = zonal_sampling.MAX_ZONES if zone_assets and not has_area_output else 20
+    if len(regions) > max_regions:
+        raise WorkflowError("region_required", f"一次最多统计 {max_regions} 个研究区，请选择一个较小的范围。")
 
     def point_features(step):
         asset = reference(step.points)
@@ -927,6 +939,20 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
             return [_statistics(step, inputs[step.raster], regions or inputs[step.raster].regions, store)]
         if isinstance(step, GroupStatsStep):
             return _group_statistics(step, inputs[step.raster], inputs[step.categories], regions or inputs[step.raster].regions, store)
+        if isinstance(step, ZonalClassStatsStep):
+            raster = inputs[step.raster]
+            if not step.band and len(raster.bands) != 1:
+                raise WorkflowError("class_band_required", "请选择一个用于分区统计的类别波段。")
+            [band] = _bands([step.band or raster.bands[0]], raster.bands, _raster_profile(raster))
+            return zonal_sampling.statistics(step, reference(step.zones), raster.single().select(band), raster.dataset)
+        if isinstance(step, SelectZoneStep):
+            return zonal_sampling.select(step, inputs[step.from_stats])
+        if isinstance(step, StratifiedSampleStep):
+            selected = inputs[step.zone]
+            counts, data = zonal_sampling.sample(step, selected)
+            artifact = PointsArtifact(id=ctx.run.id, data=data, label_source=selected.statistics.dataset,
+                                      label_field="code", regions=[selected.region])
+            return SamplePoints(ctx.run, artifact, tuple(counts))
         if isinstance(step, ImportPointsStep):
             if reuse_import(step):
                 return SamplePoints(current_sample, saved_points)
@@ -967,6 +993,8 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
                     progress.inputs.extend(assets.analysis_source(reference(step.points), item)
                                            for _, _, item in point_inputs[step.id])
                     progress.inputs = list({(item.asset_id, item.feature_id): item for item in progress.inputs}.values())
+                if isinstance(step, ZonalClassStatsStep):
+                    progress.inputs.append(assets.analysis_source(reference(step.zones)))
                 if isinstance(step, (StatsStep, GroupStatsStep)):
                     raster = previous[step.raster]
                     progress.parameters.update(dataset=raster.dataset, periods=[label for label, _ in raster.parts],
@@ -1018,8 +1046,31 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
                             if not explicitly_shown:
                                 ctx.run.layers.append(TaskLayer(kind="raster", title=f"{output.parts[0][0]} 年度 EVI",
                                                                 url=f"/api/workbench/evi/{output.legacy_product_id}/layer"))
+                    elif isinstance(output, zonal_sampling.ZonalStatistics):
+                        progress.parameters.update(scale=output.scale, name_field=output.name_field,
+                                                   region_count=len(output.zones), dataset=output.dataset)
+                        ctx.table("各分区面积与地类数", ["分区", "面积（平方公里）", "地类数"],
+                                  [[zone.name, zone.area_km2, zone.class_count] for zone in output.zones],
+                                  [output.asset.gee_id or output.asset.title, output.dataset, f"统计尺度 {output.scale:g} m"])
+                    elif isinstance(output, zonal_sampling.SelectedZone):
+                        progress.parameters.update(regions=[output.zone.name], area_km2=output.zone.area_km2,
+                                                   class_count=output.zone.class_count, scope_id=output.zone.key)
+                        ctx.table("选中分区", ["分区", "面积（平方公里）", "地类数"],
+                                  [[output.zone.name, output.zone.area_km2, output.zone.class_count]],
+                                  [output.statistics.asset.gee_id or output.statistics.asset.title])
                     elif isinstance(output, SamplePoints):
                         ctx.run.sample_run_id = output.source.id
+                        if isinstance(step, StratifiedSampleStep):
+                            ctx.store.save_points(output.artifact)
+                            ctx.run.resolved_regions = output.artifact.regions
+                            if step.show_points:
+                                ctx.run.layers.append(TaskLayer(kind="points", title="分层样本点", focus=True,
+                                    url=f"/api/workbench/runs/{ctx.run.id}/points"))
+                            ctx.table("分层样本数量", ["地类代码", "训练点", "留出点", "达到配额"],
+                                      [[item.code, item.training, item.validation,
+                                        "是" if (item.training, item.validation) ==
+                                            (step.training_per_class, step.validation_per_class) else "否"] for item in output.counts],
+                                      [output.artifact.label_source, f"seed: {step.seed}"])
                         if isinstance(step, ImportPointsStep):
                             if output.source.id == ctx.run.id:
                                 ctx.store.save_points(output.artifact)
@@ -1062,6 +1113,13 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
         return "已生成地图图层。" + "、".join(layer.title for layer in ctx.run.layers) + "。图层详情列出范围、数据和实际时段。"
     if plan.chart and ctx.run.layers:
         return "已加载地图图层，并生成统计图。可在对话里展开图表或下载原始统计值。"
+    selected_zones = [value for value in outputs.values() if isinstance(value, zonal_sampling.SelectedZone)]
+    if selected_zones:
+        selected = selected_zones[-1]
+        reply = f"共统计 {len(selected.statistics.zones)} 个分区，按指定规则选中「{selected.zone.name}」。"
+        if any(isinstance(step, StratifiedSampleStep) for step in plan.steps):
+            reply += "各地类的训练点、留出点实际数量和配额达成情况见统计表。"
+        return reply
     return "分析已完成。结果包含本次使用的数据和参数，可在工作台查看或下载。"
 
 

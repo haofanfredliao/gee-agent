@@ -38,14 +38,18 @@ class Region(AnalysisInput):
     asset: AssetId | None = Field(default=None, description="Attached region or vector asset ID; use the actual geometry")
     provenance_quote: str | None = Field(default=None, min_length=2, max_length=100, description="Exact location text from the current user message when the place is translated")
     feature: DrawingId | None = Field(default=None, description="Optional feature ID within an attached drawing")
+    cloud_feature: str | None = Field(default=None, min_length=1, max_length=200,
+        description="Verified feature ID within an attached Earth Engine vector asset")
     saved: SavedRegion | None = Field(default=None, description="Use the actual extent of a referenced saved raster or point set")
 
     @model_validator(mode="after")
     def validate_region(self):
         if sum(map(bool, (self.bbox, self.district, self.asset, self.place, self.saved))) != 1:
             raise ValueError("Supply exactly one bbox, named place, administrative district, attached asset, or saved region")
-        if self.feature and not self.asset:
+        if (self.feature or self.cloud_feature) and not self.asset:
             raise ValueError("A feature ID requires a drawing asset")
+        if self.feature and self.cloud_feature:
+            raise ValueError("A region can reference only one feature")
         if self.bbox:
             west, south, east, north = self.bbox
             if not (-180 <= west < east <= 180 and -85 <= south < north <= 85):
@@ -168,6 +172,36 @@ class GroupStatsStep(Step):
     layout: Literal["rows", "compare"] = "rows"
 
 
+class ZonalClassStatsStep(Step):
+    op: Literal["zonal_class_stats"]
+    raster: NodeId = Field(description="Earlier categorical raster node, e.g. asset_raster")
+    zones: AssetId = Field(description="Attached polygon collection or drawing ID. Each feature is a separate zone.")
+    band: Band | None = Field(default=None, description="Categorical band. Omit for a single-band raster.")
+    name_field: str | None = Field(default=None, min_length=1, max_length=100, description="Existing zone label field")
+    scale: float | None = Field(default=None, ge=0.05, le=5000, description="Defaults to the class raster's native scale")
+    exclude_codes: list[int] = Field(default_factory=list, max_length=16)
+
+
+class ZoneOrdering(AnalysisInput):
+    field: Literal["class_count", "area_km2"]
+    direction: Literal["asc", "desc"]
+
+
+class SelectZoneStep(Step):
+    op: Literal["select_zone"]
+    from_stats: NodeId = Field(description="Earlier zonal_class_stats node. Select the first zone after sorting.")
+    order_by: list[ZoneOrdering] = Field(min_length=1, max_length=2, description="Ordered priorities; second rule breaks ties")
+
+
+class StratifiedSampleStep(Step):
+    op: Literal["stratified_sample"]
+    zone: NodeId = Field(description="Earlier select_zone node; use its geometry, category band, grid and exclusions")
+    training_per_class: int = Field(ge=1, le=250)
+    validation_per_class: int = Field(ge=1, le=250)
+    seed: int = Field(42, ge=0, le=2_147_483_647)
+    show_points: bool = Field(default=False, description="Add the sampled points to the map when requested")
+
+
 class PointsStep(Step):
     op: Literal["points"]
     source: Literal["current", "latest", "asset"] = "current"
@@ -216,7 +250,8 @@ class AssessStep(Step):
 
 AnalysisStep = Annotated[
     RasterStep | ReuseRasterStep | AssetRasterStep | AssetTableStep | ReadPointStep | SampleRasterPointsStep | AnnualEviStep | TransformStep | StatsStep | GroupStatsStep | PointsStep
-    | ImportPointsStep | FeaturesStep | TrainStep | ClassifyStep | AssessStep | ShowRasterStep,
+    | ImportPointsStep | FeaturesStep | TrainStep | ClassifyStep | AssessStep | ShowRasterStep
+    | ZonalClassStatsStep | SelectZoneStep | StratifiedSampleStep,
     Field(discriminator="op"),
 ]
 
@@ -226,6 +261,7 @@ OUTPUT_KIND = {
     "stats": "table", "group_stats": "table", "asset_raster": "raster", "asset_table": "table",
     "read_point": "table", "sample_raster_points": "table", "assess": "table", "classify": "raster",
     "show_raster": "map",
+    "zonal_class_stats": "zone_stats", "select_zone": "zone", "stratified_sample": "points",
 }
 INPUT_KIND = {
     "derive": {"raster": "raster"}, "stats": {"raster": "raster"}, "sample_raster_points": {"raster": "raster"},
@@ -233,6 +269,8 @@ INPUT_KIND = {
     "sample_features": {"raster": "raster", "points": "points"}, "train_rf": {"samples": "samples"},
     "classify": {"model": "model", "raster": "raster"}, "assess": {"model": "model"},
     "show_raster": {"raster": "raster"},
+    "zonal_class_stats": {"raster": "raster"}, "select_zone": {"from_stats": "zone_stats"},
+    "stratified_sample": {"zone": "zone"},
 }
 
 
@@ -259,9 +297,12 @@ class AnalysisPlan(AnalysisInput):
                 if outputs.get(ref) != kind:
                     raise ValueError(f"{step.id}.{field} must reference an earlier {kind} output")
             outputs[step.id] = OUTPUT_KIND[step.op]
-        if not any(step.op in {"stats", "group_stats", "classify", "assess", "annual_evi", "import_points", "asset_table", "read_point", "sample_raster_points", "show_raster"} for step in self.steps):
+        if sum(isinstance(step, (ImportPointsStep, StratifiedSampleStep)) for step in self.steps) > 1 and any(
+                isinstance(step, StratifiedSampleStep) for step in self.steps):
+            raise ValueError("Only one new point set can be saved per analysis when using stratified_sample")
+        if not any(step.op in {"stats", "group_stats", "classify", "assess", "annual_evi", "import_points", "asset_table", "read_point", "sample_raster_points", "show_raster", "zonal_class_stats", "select_zone", "stratified_sample"} for step in self.steps):
             raise ValueError("Include an explicit output, such as show_raster for a map or stats for a table")
-        if self.chart and not any(step.op in {"stats", "group_stats", "asset_table", "assess", "sample_raster_points"} for step in self.steps):
+        if self.chart and not any(step.op in {"stats", "group_stats", "asset_table", "assess", "sample_raster_points", "zonal_class_stats", "stratified_sample"} for step in self.steps):
             raise ValueError("A chart needs a table-producing step, such as stats")
         return self
 

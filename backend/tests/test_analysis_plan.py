@@ -1,10 +1,11 @@
 """Regressions for graph validation, recovery, and reusable analysis inputs."""
 
+from contextlib import closing
 from datetime import date
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import ee
 from pydantic import ValidationError
@@ -13,6 +14,9 @@ from backend.app.agents import workbench
 from backend.app.core.errors import WorkflowError
 from backend.app.models.analysis_plan import AnalysisPlan, MapPlan, RasterArtifact, RasterPartRecord, RasterStep
 from backend.app.models.workbench import PointsArtifact, WorkbenchRequest
+from backend.app.models.workspace_assets import AssetRecord, NewAsset
+from backend.app.services import workspace_assets, zonal_sampling
+from backend.app.services.label_points import split_samples
 from evaluation.legacy_recipe_ranking import retrieve_recipes
 from backend.app.services import analysis_engine as engine
 from backend.app.services.workbench_store import WorkbenchStore
@@ -121,6 +125,68 @@ class AnalysisPlanTest(unittest.TestCase):
         partial = RasterStep(id="r", op="raster", dataset="a", bands=["b"], start=date(2024, 2, 12),
                              end=date(2024, 3, 1), period="monthly")
         self.assertEqual(engine._periods(partial), [("2024-02", date(2024, 2, 12), date(2024, 3, 1))])
+
+    def test_zonal_graph_passes_selected_geometry_to_stratified_sampling(self):
+        drawn = workspace_assets.asset_add(self.store, NewAsset.model_validate({
+            "ref": "drawing", "title": "对照区域", "drawing": {
+                "layer_id": "a" * 32, "revision": "b" * 32, "scope": "layer",
+                "features": [
+                    {"id": key * 32, "name": name, "geometry": {"type": "rectangle", "bounds": bounds}}
+                    for key, name, bounds in (("c", "小面", [4, 52, 4.01, 52.01]), ("d", "大面", [4, 52, 4.03, 52.03]))
+                ],
+            },
+        }))
+        raster_asset = AssetRecord(id="e" * 24, title="分类图", kind="raster", ref="gee", origin="catalog",
+                                   gee_id="example/classes", created_at="2026-12-17")
+        with closing(self.store.connect()) as db, db:
+            workspace_assets._workspace_table(db)
+            workspace_assets._put(db, raster_asset)
+        steps = [
+            {"id": "classes", "op": "asset_raster", "asset": raster_asset.id},
+            {"id": "counts", "op": "zonal_class_stats", "raster": "classes", "zones": drawn.id},
+            {"id": "winner", "op": "select_zone", "from_stats": "counts", "order_by": [
+                {"field": "class_count", "direction": "desc"}, {"field": "area_km2", "direction": "desc"}]},
+            {"id": "points", "op": "stratified_sample", "zone": "winner", "training_per_class": 3,
+             "validation_per_class": 2, "show_points": True},
+        ]
+        with self.assertRaisesRegex(ValidationError, "earlier zone output"):
+            AnalysisPlan(steps=[*steps[:2], {**steps[3], "zone": "counts"}])
+        plan = AnalysisPlan(steps=steps)
+        incomplete = AnalysisPlan(steps=steps[:2])
+        run = workbench.new_run(WorkbenchRequest(message="分区统计后选地类数最多的面，同分选面积最大的面，在选中区分层抽样并上图。",
+                                                 asset_ids=[drawn.id, raster_asset.id]), self.store)
+        image = Mock()
+        selected_shape = Mock()
+        raster = engine.Raster("example/classes", ("class",), (), (("静态", image),), Mock())
+        artifact = RasterArtifact(id="classes", dataset=raster.dataset, title="分类图", bands=["class"], regions=[],
+                                  parts=[RasterPartRecord(label="静态", image={})], projection={})
+        statistics = zonal_sampling.ZonalStatistics(drawn, (
+            zonal_sampling.Zone("c" * 32, "小面", 2, 1.2),
+            zonal_sampling.Zone("d" * 32, "大面", 2, 2.4),
+        ), image, raster.dataset, 20, None)
+        # Duplicate draws and a rare class still produce disjoint sets and actual quotas.
+        points = [{"properties": {"code": code}, "geometry": {"type": "Point", "coordinates": [4, latitude]}}
+                  for code, latitude in [(1, 52), (1, 52), (1, 52.01), (2, 52.02)]]
+        expected_counts, expected_points = split_samples(points, 3, 2, 42)
+        with (patch.object(workbench, "choose_tool", side_effect=[
+                  ("execute_analysis_plan", incomplete, 20), ("execute_analysis_plan", plan, 30),
+              ]) as choose,
+              patch.object(engine, "initialize_gee"), patch.object(engine, "_attached_raster", return_value=raster),
+              patch.object(engine, "_record", return_value=artifact),
+              patch.object(workspace_assets, "asset_geometry", return_value=selected_shape),
+              patch.object(zonal_sampling, "statistics", return_value=statistics),
+              patch.object(zonal_sampling, "sample", return_value=(expected_counts, expected_points)) as sample):
+            workbench.execute_run(run, self.store)
+        self.assertEqual(run.status, "complete")
+        self.assertEqual(choose.call_count, 2)
+        self.assertEqual(run.steps[0].status, "failed")
+        self.assertEqual(sample.call_args.args[1].geometry, selected_shape)
+        self.assertEqual(sample.call_args.args[1].region.feature, "d" * 32)
+        self.assertEqual(run.sample_run_id, run.id)
+        self.assertEqual(run.tables[1].rows, [["大面", 2.4, 2]])
+        self.assertEqual(run.tables[-1].rows, [[1, 2, 0, "否"], [2, 1, 0, "否"]])
+        self.assertEqual(len(self.store.get_points(run.id).data["features"]), 3)
+        self.assertEqual(run.layers[0].kind, "points")
 
     def test_retry_for_transient_only(self):
         class HttpCause(Exception):

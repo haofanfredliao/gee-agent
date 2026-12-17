@@ -14,7 +14,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from backend.app.agents.tool_dispatch import Clarification, choose_tool, tool_definitions
 from backend.app.services.earth_engine import current_project
 from backend.app.core.errors import WorkflowError
-from backend.app.models.analysis_plan import AnalysisInput, AnalysisPlan, AnnualEviStep, GroupStatsStep, MapPlan, PointsStep, RasterStep, Region, SavedRegion
+from backend.app.models.analysis_plan import (
+    AnalysisInput, AnalysisPlan, AnnualEviStep, GroupStatsStep, MapPlan, PointsStep, RasterStep, Region, SavedRegion,
+    ZonalClassStatsStep,
+)
 from backend.app.models.event_search import EventMethodChoice, EventSearchRequest, QualityReference
 from backend.app.models.lab2 import AnnualEviSpec
 from backend.app.models.workbench import PointsArtifact, RasterOutputRef, TaskLayer, TaskStep, TaskTable, WorkbenchRequest, WorkbenchRun
@@ -179,6 +182,16 @@ Do not invent dates. Use date_policy=recent_available only for delegated selecti
 Dates are start-inclusive and end-exclusive. Preserve the requested date, sensor, band, method and brief labels.
 Choose a single yearly raster for consecutive annual statistics, and only the requested metrics.
 Use attached references by ID and actual geometry. Use asset_raster for images and asset_table for tables/charts.
+For per-polygon class counts or ranking on an attached vector and categorical raster, use asset_raster and
+zonal_class_stats. Pass the vector asset ID as zones. When the referenced raster is clear and no band name
+was supplied, omit bands on asset_raster and band on zonal_class_stats; execution inspects actual bands and
+uses the only band if unambiguous. Omit name_field to discover the labels from the actual vector schema.
+Do not ask for a band name or region name field before inspecting these assets.
+For sampling in the winning zone, use select_zone with the requested ordering and stratified_sample with
+the exact training and validation counts. Use show_points to map sample points. Only include show_raster
+if the user separately asks to display imagery. Include both the ranking and sampling operations in one plan.
+When generating new samples, use the requested class raster and zone. Existing point references are only
+inputs for explicitly requested reuse, validation or comparison.
 Sample drawn points with sample_raster_points or read_point. For a drawing use the whole layer or the specified
 feature. When the user means one ambiguous feature, clarify with drawing_asset and shape.
 For RF execution compose points/import_points, raster, sample_features, train_rf and requested classify/assess.
@@ -395,25 +408,37 @@ _MAP_REQUEST = re.compile(
     r"|\b(?:add|load|show|display)\b[^.?!;]{0,55}\b(?:map|imagery)\b",
     re.I,
 )
+_STRATIFIED_REQUEST = re.compile(r"分层(?:抽样|采样)|\bstratified sampl(?:e|es|ing)\b", re.I)
+_RANKED_ZONE_REQUEST = re.compile(
+    r"同分|选(?:择)?[^。！？；，,;?!]{0,35}(?:最多|最少|最大|较大|最小|较小)[^。！？；，,;?!]{0,18}(?:区|面)"
+    r"|\b(?:top-ranked|highest-ranked|lowest-ranked)\b",
+    re.I,
+)
 
 
 def _explicit_request(pattern: re.Pattern, message: str) -> str | None:
     for clause in re.split(r"[。！？；，,;?!\n]", message):
         match = pattern.search(clause)
-        if match and not re.search(r"不要|不用|无需|别|如何|怎么|\b(?:do not|don't|without|how to)\b",
+        if match and not re.search(r"不要|不用|无需|别|如何|怎么|解释|讲讲|\b(?:do not|don't|without|how to|explain)\b",
                                    clause[:match.start()], re.I):
             return match.group()
     return None
 
 
 def _missing_plan_deliverables(plan: AnalysisPlan | None, message: str) -> list[str]:
+    missing = []
+    map_request = _explicit_request(_MAP_REQUEST, message)
+    if _explicit_request(_STRATIFIED_REQUEST, message) and _explicit_request(_RANKED_ZONE_REQUEST, message):
+        sampling = [step for step in plan.steps if step.op == "stratified_sample"] if plan else []
+        if not sampling:
+            missing.append("zonal_class_stats, select_zone and stratified_sample for the requested ranked-zone samples")
+        elif map_request and not any(step.show_points for step in sampling):
+            missing.append("show_points=true to add the requested sample points to the map")
     chart_request = _explicit_request(_CHART_REQUEST, message)
     if not chart_request:
-        return []
-    map_request = _explicit_request(_MAP_REQUEST, message)
+        return missing
     if plan is None:
-        return ["the requested map layer and computed chart"] if map_request else []
-    missing = []
+        return [*missing, "the requested map layer and computed chart"] if map_request else missing
     if not plan.chart:
         missing.append("the requested chart and its data table")
     elif plan.chart != "line" and re.search(r"折线图|曲线|\b(?:line chart|curve)\b", chart_request, re.I):
@@ -475,7 +500,12 @@ def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, 
                              title_observer=capture_title if ctx.run.conversation_title is None else None)
         action, args, tokens = result
         plan = args if isinstance(args, AnalysisPlan) else getattr(args, "plan", None)
-        missing = [] if isinstance(args, Clarification) else _missing_plan_deliverables(plan, ctx.run.message)
+        metadata_question = isinstance(args, Clarification) and re.search(r"波段|区名字段|\b(?:band|field)\b", args.question, re.I)
+        attached = details.get("attached_assets", [])
+        read_metadata = metadata_question and sum(item["kind"] == "raster" for item in attached) == 1 and any(
+            item["kind"] in {"vector", "region"} for item in attached)
+        may_stop = isinstance(args, RegisteredWorkflow) or isinstance(args, Clarification) and not read_metadata
+        missing = [] if may_stop else _missing_plan_deliverables(plan, ctx.run.message)
         if missing:
             error = WorkflowError("deliverables_missing",
                                   "计划缺少用户请求的交付物。Use execute_analysis_plan for "
@@ -660,6 +690,8 @@ def _authorize_region(region: Region, run: WorkbenchRun, *, previous=None, named
     if region.asset:
         if region.asset not in run.asset_ids:
             raise WorkflowError("region_required", "请选择已经加入本次上下文的研究区。")
+        if region.cloud_feature and region.cloud_feature.casefold() not in text:
+            raise WorkflowError("region_required", "请引用已保存的范围，或明确指定矢量要素 ID。")
         return region
     if region.saved:
         areas = previous.get((region.saved.source, region.saved.artifact), ())
@@ -697,6 +729,8 @@ def _authorize_region(region: Region, run: WorkbenchRun, *, previous=None, named
 def _authorize_plan(plan: AnalysisPlan, run: WorkbenchRun, *, store=None, current_sample=None, raster_run=None) -> AnalysisPlan:
     if any(step.op == "show_raster" and len(step.bands) == 2 for step in plan.steps):
         raise WorkflowError("plan_invalid", "show_raster requires one band or three RGB bands. Omit show_raster if the user only asked to keep the raster.")
+    if any(isinstance(step, ZonalClassStatsStep) and step.zones not in run.asset_ids for step in plan.steps):
+        raise WorkflowError("plan_invalid", "zonal_class_stats.zones must be an attached vector or drawing asset ID.")
     if plan.viewport_quote and plan.viewport_quote.casefold() not in run.message.casefold():
         raise WorkflowError("region_required", "请明确是否按当前地图视野来限定分析范围。")
     if isinstance(plan, MapPlan) and not (plan.regions or plan.viewport_quote) and any(
@@ -916,7 +950,7 @@ def execute_run(run: WorkbenchRun, store: WorkbenchStore) -> None:
     except Exception as exc:
         run.error_code = exc.code if isinstance(exc, WorkflowError) else "execution_error"
         run.status = "needs_input" if run.error_code in {"region_required", "point_required", "dates_required", "map_period_missing", "event_dates_required", "registered_reference_required", "sample_reference_missing", "raster_reference_missing", "evi_reference_missing", "map_layer_required", "display_bands_required"} else "failed"
-        run.reply = "这次没有生成可执行的计划。请明确要交付的图层、表格或其他结果。" if run.error_code == "plan_invalid" else _error_text(exc)
+        run.reply = "任务计划未通过校验。运行详情列出了失败步骤。" if run.error_code == "plan_invalid" else _error_text(exc)
         if run.error_code == "deliverables_missing":
             run.reply = "这次的计划未能覆盖你要求的全部交付物，未继续执行不完整的分析。"
     finally:
