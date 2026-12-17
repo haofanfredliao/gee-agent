@@ -21,7 +21,8 @@ for env_path in (root / ".env", root / ".env.example"):
 
 
 def main():
-    from backend.app.services.gee_client import init_gee_client, load_simple_asset
+    from backend.app.services.gee_client import init_gee_client
+    from backend.app.tools.execution.gee_tasks import load_simple_asset
     ok = init_gee_client()
     if not ok:
         project = os.environ.get("GEE_PROJECT_ID", "")

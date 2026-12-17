@@ -1,0 +1,26 @@
+{
+  "name": "gee-lab2-workbench",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "@geoman-io/leaflet-geoman-free": "^2.20.9",
+    "@maplibre/maplibre-gl-leaflet": "^0.1.4",
+    "chart.js": "^4.6.3",
+    "leaflet": "^1.9.4",
+    "maplibre-gl": "^6.22.0",
+    "react": "^19.2.5",
+    "react-dom": "^19.2.5"
+  },
+  "devDependencies": {
+    "@types/leaflet": "^1.9.21",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.0"
+  }
+}

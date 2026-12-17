@@ -3,10 +3,16 @@
 对外只暴露 `run(code, gee_module)` 一个函数，屏蔽内部 exec() 细节。
 """
 import io
+import re
 import sys
 from typing import Any, Dict, List, Optional
 
 from backend.app.sandbox.env_rules import SANDBOX_UNSAFE_PATTERNS
+
+_PLACEHOLDER_ASSET_PATTERNS: List[re.Pattern] = [
+    re.compile(r"projects/reference_map_asset_path"),
+    re.compile(r"projects/sample_points_asset_path"),
+]
 
 
 def check_code_safety(code: str) -> Optional[str]:
@@ -21,6 +27,13 @@ def check_code_safety(code: str) -> Optional[str]:
     for pattern in SANDBOX_UNSAFE_PATTERNS:
         if pattern.search(code):
             return f"代码含有被禁止的操作：{pattern.pattern}"
+    for pattern in _PLACEHOLDER_ASSET_PATTERNS:
+        if pattern.search(code):
+            return (
+                "检测到占位资产路径，缺少真实可读的 asset ID。"
+                "请提供真实路径或使用已验证默认路径。"
+                " BLOCKED_MISSING_ASSET_IDS"
+            )
     return None
 
 
@@ -34,6 +47,44 @@ class _MockMap:
         self.tile_url: Optional[str] = None
         self.layers: List[Dict[str, Any]] = []
 
+    @staticmethod
+    def _looks_like_vector_object(ee_object: Any) -> bool:
+        class_name = ee_object.__class__.__name__.lower()
+        return any(token in class_name for token in ("featurecollection", "feature", "geometry"))
+
+    @staticmethod
+    def _color_from_vis(vis_params: Optional[Dict[str, Any]]) -> str:
+        vis = vis_params or {}
+        if isinstance(vis.get("color"), str) and vis.get("color", "").strip():
+            return vis["color"].strip()
+        palette = vis.get("palette")
+        if isinstance(palette, str):
+            first = palette.split(",")[0].strip()
+            if first:
+                return first
+        if isinstance(palette, list):
+            for item in palette:
+                if str(item).strip():
+                    return str(item).strip()
+        return "ff4fa3"
+
+    @classmethod
+    def _vector_paint_config(cls, vis_params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        color = cls._color_from_vis(vis_params)
+        width_raw = (vis_params or {}).get("width", (vis_params or {}).get("pointSize", 4))
+        try:
+            width = max(2, int(float(width_raw)))
+        except (TypeError, ValueError):
+            width = 4
+        return {
+            "width": width,
+            "map_vis": {
+                "min": 0,
+                "max": 1,
+                "palette": ["00000000", color],
+            },
+        }
+
     def addLayer(  # noqa: N802
         self,
         ee_object: Any,
@@ -43,27 +94,42 @@ class _MockMap:
         opacity: float = 1.0,
     ) -> None:
         try:
+            if self._looks_like_vector_object(ee_object):
+                raise AttributeError("vector-layer-rasterize")
             map_id = ee_object.getMapId(vis_params or {})
             url = map_id.get("tile_fetcher").url_format if map_id else None
             if url:
                 self.tile_url = url
-                self.layers.append({"name": name or "layer", "tile_url": url})
+                self.layers.append({
+                    "name": name or "layer",
+                    "tile_url": url,
+                    "opacity": opacity,
+                    "shown": shown,
+                    "vis_params": vis_params or {},
+                })
         except AttributeError:
-            # ee_object 不是 Image（如 FeatureCollection/Feature），用 paint 转换后再取 tile
+            # ee_object 不是 Image（如 FeatureCollection 或 Feature），用 paint 转换后再取 tile。
             try:
                 import ee as _ee
-                # Image.paint 要求 FeatureCollection；若传入 Feature 则先包装
-                if isinstance(ee_object, _ee.Feature):
-                    paintable = _ee.FeatureCollection([ee_object])
-                else:
-                    paintable = ee_object
-                painted = _ee.Image().paint(paintable, 1)
-                paint_vis = vis_params or {"palette": ["FF0000"]}
-                map_id = painted.getMapId(paint_vis)
+                vector_cfg = self._vector_paint_config(vis_params)
+                paint_vis = vector_cfg["map_vis"]
+                try:
+                    map_id = _ee.Image().byte().paint(ee_object, 1, vector_cfg["width"]).getMapId(paint_vis)
+                except Exception:
+                    # ee_object 是 Feature，需先包装成 FeatureCollection
+                    map_id = _ee.Image().byte().paint(
+                        _ee.FeatureCollection([ee_object]), 1, vector_cfg["width"]
+                    ).getMapId(paint_vis)
                 url = map_id.get("tile_fetcher").url_format if map_id else None
                 if url:
                     self.tile_url = url
-                    self.layers.append({"name": name or "layer", "tile_url": url})
+                    self.layers.append({
+                        "name": name or "layer",
+                        "tile_url": url,
+                        "opacity": opacity,
+                        "shown": shown,
+                        "vis_params": paint_vis,
+                    })
             except Exception as err2:
                 print(f"[Map.addLayer error] {err2}")
         except Exception as err:
@@ -76,7 +142,7 @@ class _MockMap:
         pass
 
 
-def run(code: str, gee_module: Any) -> Dict[str, Any]:
+def run(code: str, gee_module: Any, aoi_boundary_path: Optional[str] = None) -> Dict[str, Any]:
     """
     在受控沙箱中执行 GEE 代码片段。
 
@@ -113,8 +179,26 @@ def run(code: str, gee_module: Any) -> Dict[str, Any]:
     old_stdout = sys.stdout
     sys.stdout = captured
 
-    # 2. 隔离命名空间：只预置 ee 和 Map
-    global_env: Dict[str, Any] = {"ee": gee_module, "Map": mock_map}
+    # 2. 隔离命名空间：只预置 ee、Map 和受控 helper
+    from backend.app.tools.geo.osm_boundary import (
+        load_cached_boundary_fc,
+        load_hong_kong_osm_boundary_fc,
+    )
+
+    def _load_aoi_boundary() -> Any:
+        if not aoi_boundary_path:
+            raise FileNotFoundError(
+                "No AOI boundary cache was prepared for this execution. "
+                "The backend should resolve the place name before generated code calls load_aoi_boundary()."
+            )
+        return load_cached_boundary_fc(gee_module, aoi_boundary_path)
+
+    global_env: Dict[str, Any] = {
+        "ee": gee_module,
+        "Map": mock_map,
+        "load_aoi_boundary": _load_aoi_boundary,
+        "osm_hk_boundary": lambda: load_hong_kong_osm_boundary_fc(gee_module),
+    }
 
     try:
         exec(code, global_env, global_env)  # nosec B102

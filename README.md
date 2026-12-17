@@ -2,15 +2,48 @@
 
 基于 **ReAct 架构**的 Google Earth Engine 智能助手，使用 FastAPI + Streamlit + Chroma 构建。
 
+## Earth Engine 地理分析工作台
+
+工作台使用同一个 FastAPI 服务。左侧可以浏览 GEE 项目资产、从公开目录或按 Asset ID 加入数据，并保存 Agent 产物。地图提供底图切换、点位检查和带图层的绘图工具，支持点、多段线、多边形和矩形。聊天框用 `+` 或 `@` 引用资产、图层、单个要素和已有产物。运行详情可回看任务实际使用的几何和参数。图表可展开编辑、下载原表或保存到资产库。Lab 2 的多区 EVI 对照走通用计划，Lab 3 支持分层抽样及课程独立样本验证。
+
+```bash
+npm --prefix frontend/lab2 ci
+npm --prefix frontend/lab2 run build
+UV_NO_CACHE=1 uv run --no-sync uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+```
+
+打开 `http://127.0.0.1:8000/workbench/`。原 `/lab2/` 地址也打开同一个工作台。`.env` 使用 `GEE_PROJECT_ID` 与 `DEEPSEEK_API_KEY`（也接受 `DS_API_KEY`）。项目产物、任务记录和样本点保存在 `data/lab2.sqlite3`，地图瓦片由 Earth Engine 提供。
+
+运行 `UV_NO_CACHE=1 uv run --no-sync python -m unittest discover -s backend/tests` 检查本地回归。[Pitch 前回归归档](docs/regression-coverage.md) 汇总问句、复跑入口和旧 RAG 题型对照。详细记录见 [资产工作台验收](docs/asset-workspace.md)、[工作台评测](docs/workbench-evaluation.md) 和 [Lab 2 验证 memo](docs/lab2-verification-memo.md)。
+
+### 构建云端工作台镜像
+
+启用 Cloud Build 和 Artifact Registry 后，在部署区域创建 Docker 仓库。将下面命令中的项目 ID、仓库和镜像标签换成构建目标。
+
+```bash
+gcloud builds submit . --project=PROJECT_ID --region=asia-southeast1 \
+  --ignore-file=.gcloudignore --config=cloudbuild.yaml \
+  --substitutions=_IMAGE=asia-southeast1-docker.pkg.dev/PROJECT_ID/REPOSITORY/workbench:TAG
+```
+
+Cloud Build 会构建前端，在容器中运行后端回归，再检查健康接口、React 静态资源和未登录时的访问限制。镜像从环境变量读取 Google OAuth 配置，默认监听端口 8080，也接受 Cloud Run 注入的 `PORT`。
+
+### 测试站和试用站
+
+使用同一个镜像摘要的发布流程：
+
+1. Cloud Build 通过后，把镜像摘要部署到 `gee-agent-staging`。测试服务使用独立的 OAuth 回调、工作区和令牌加密密钥，空闲时可缩到零实例。
+2. 用测试账号在 staging 验证登录选项目、真实瓦片、SRTM 双区域统计和 CSV、以及同景换色。对本次改动触及的链路另选真任务，用实际输出判定通过。
+3. 验收后，将同一个镜像摘要部署到 `gee-agent-pilot`，并复查线上健康和登录入口。
+
+测试工作区使用容器内 SQLite，每次都可通过测试账号和资产 ID 重建。OAuth 客户端必须事先允许测试站的完整 `/api/auth/google/callback` 地址。
+
+
 ---
 
-## DEMO
+## 旧版 `/chat` 的 ReAct Orchestrator
 
-![ezgif-23db9c733c201727](./docs/ezgif-23db9c733c201727.gif)
-
-## 架构图
-
-系统以一个 **Observe-Think-Act 循环**（ReAct）为核心，统一处理所有用户请求。每次对话先由 Router 分类意图，再走对应的执行分支，所有中间状态均通过 Session Store 跨请求持久化。
+旧版 `/chat` 通过 **Observe-Think-Act 循环**处理请求。每次对话先由 Router 分类意图，再执行对应分支，Session Store 跨请求保存中间状态。
 
 ```mermaid
 flowchart TD

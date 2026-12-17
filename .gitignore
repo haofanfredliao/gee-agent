@@ -1,6 +1,12 @@
+# Local system and editor files
+.DS_Store
+.idea/
+
 # Python-generated files
 __pycache__/
 *.py[oc]
+.pytest_cache/
+.ipynb_checkpoints/
 build/
 dist/
 wheels/
@@ -11,6 +17,14 @@ wheels/
 
 # Environment variables
 .env
-.env.example
+.env.*
+!.env.example
 
-data/
+# Local runtime state and dependencies
+/data/
+/configs/settings.yaml
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+node_modules/

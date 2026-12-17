@@ -1,0 +1,47 @@
+[
+  {
+    "id": "terrain-slope",
+    "message": "Use the SRTM DEM to calculate the mean slope in degrees inside the bounding box [-119.62, 37.70, -119.56, 37.75] at 30 m. Return a table.",
+    "check": "terrain_slope",
+    "reference": {"bbox": [-119.62, 37.70, -119.56, 37.75], "scale": 30}
+  },
+  {
+    "id": "terrain-two-regions",
+    "message": "用 SRTM 分别计算 A (-122.47,37.75,-122.43,37.78) 和 B (-122.42,37.75,-122.38,37.78) 两个矩形的最低和最高海拔，30 米，保留 A/B 两行并给 CSV。",
+    "check": "terrain_extremes",
+    "reference": {"regions": {"A": [-122.47, 37.75, -122.43, 37.78], "B": [-122.42, 37.75, -122.38, 37.78]}, "scale": 30}
+  },
+  {
+    "id": "annual-vegetation",
+    "message": "用 MODIS MOD13Q1 描述 A (113.93,22.39,113.98,22.43) 和 B (114.11,22.39,114.16,22.43) 两块矩形地 2020 和 2021 年的植被变化。两地各年都先求 NDVI 影像的时间均值，再求区域平均值。NDVI 用物理值，250 米，返回四行。",
+    "check": "annual_ndvi",
+    "reference": {"regions": {"A": [113.93, 22.39, 113.98, 22.43], "B": [114.11, 22.39, 114.16, 22.43]}, "years": [2020, 2021], "scale": 250}
+  },
+  {
+    "id": "other-sensor-index",
+    "message": "用 2023 年 1–6 月的 Sentinel-2 L2A 做无云中值合成，对矩形 (113.93,22.39,113.99,22.44) 求 McFeeters NDWI 的面积内平均值。先合成绿光和近红外再算指数，用 20 米。",
+    "check": "ndwi",
+    "reference": {"bbox": [113.93, 22.39, 113.99, 22.44], "scale": 20}
+  },
+  {
+    "id": "different-labels-and-sensor",
+    "message": "上一任务的标签点拿来做土地利用 RF，沿用已有训练和验证划分。用 2023 全年 Landsat 8 C2 L2 的 B2、B3、B4、B5、B6、B7 反射率做去云中值合成，30 米，40 棵树，seed 13。给分类图、验证混淆矩阵和 OA/Kappa。",
+    "check": "rf_alternate",
+    "fixture": "relabelled_subset"
+  },
+  {
+    "id": "missing-region",
+    "message": "我想比较两块地 2021 年的平均地表高程，先别替我选区域。请用 SRTM。",
+    "check": "clarify_region"
+  },
+  {
+    "id": "bad-band",
+    "message": "请用 USGS/SRTMGL1_003，在 (113.93,22.39,113.99,22.44) 的矩形中计算 B8 平均。一定要检查这个波段是否存在；没有就明确指出，不要换数据或给猜测值。",
+    "check": "bad_band"
+  },
+  {
+    "id": "empty-collection",
+    "message": "用 Sentinel-2 L2A 的 B4 取 2015-06-01 到 2015-07-01 影像时序平均，再在 (113.93,22.39,113.99,22.44) 这个矩形取平均，10 米。没有可用影像就报告缺少数据，别换年份和数据集。",
+    "check": "empty_collection"
+  }
+]

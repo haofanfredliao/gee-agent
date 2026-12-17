@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="-128 -128 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">五瓣编织标志 · 海岸配色</title>
+  <defs>
+    <!-- The left shoulder rotates into the right shoulder of the next petal. -->
+    <path id="petal" d="M -39.28 -52.13
+      C -33 -69 -20 -90.9 0 -91
+      C 18.1 -90.9 32.8 -74.5 37.44 -53.46
+      C 40.9 -37.6 36.2 -24.3 25.6 -12.2
+      C 15.4 -18 12.4 -29.7 0.5 -39.9
+      C -10 -48.9 -24.6 -53.5 -39.28 -52.13 Z"/>
+    <path id="face" d="M 37.44 -53.46
+      C 40.9 -37.6 36.2 -24.3 25.6 -12.2
+      C 24.7 -11.7 20.4 -10.8 17.3 -10
+      C 26.9 -19.2 36.9 -33.7 37.44 -53.46 Z"/>
+    <mask id="aperture" x="-100" y="-100" width="200" height="200" maskUnits="userSpaceOnUse">
+      <rect x="-100" y="-100" width="200" height="200" fill="#fff"/>
+      <path fill="#000" d="M -5.15 -24.76 Q 0 -28.5 5.15 -24.76
+        L 21.95 -12.55 Q 27.11 -8.81 25.14 -2.75
+        L 18.72 17 Q 16.75 23.06 10.38 23.06
+        H -10.38 Q -16.75 23.06 -18.72 17
+        L -25.14 -2.75 Q -27.11 -8.81 -21.95 -12.55 Z"/>
+    </mask>
+  </defs>
+
+  <rect x="-128" y="-128" width="256" height="256" fill="#fff"/>
+  <g mask="url(#aperture)">
+    <!-- One continuous backing reaches all five shoulders under the petals. -->
+    <path fill="#DDB775" d="M -39.28 -52.13 L 37.44 -53.46 62.42 19.09 1.14 65.26 -61.72 21.25 Z"/>
+    <g fill="#E9C68D">
+      <use href="#face" xlink:href="#face"/>
+      <use href="#face" xlink:href="#face" transform="rotate(72)"/>
+      <use href="#face" xlink:href="#face" transform="rotate(144)"/>
+      <use href="#face" xlink:href="#face" transform="rotate(216)"/>
+      <use href="#face" xlink:href="#face" transform="rotate(288)"/>
+    </g>
+    <g fill="#163C53">
+      <use href="#petal" xlink:href="#petal"/>
+      <use href="#petal" xlink:href="#petal" fill="#197679" transform="rotate(72)"/>
+      <use href="#petal" xlink:href="#petal" transform="rotate(144)"/>
+      <use href="#petal" xlink:href="#petal" fill="#197679" transform="rotate(216)"/>
+      <use href="#petal" xlink:href="#petal" transform="rotate(288)"/>
+    </g>
+  </g>
+</svg>
