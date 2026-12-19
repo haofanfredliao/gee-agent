@@ -71,6 +71,9 @@ const parameterLabels: Record<string, string> = {
   metric: '信号', unit: '单位', tolerance_days: '允许相差天数',
   prior_bands: '原显示波段', visualization: '显示样式',
   scope_method: '范围类型', scope_source: '范围来源', scope_id: '范围标识', bounds: '经纬度范围',
+  split: '样本划分', source_run_id: '来源运行', sources: '数据来源',
+  reference_field: '参考字段', prediction_field: '预测字段', valid_pairs: '有效配对数',
+  input_rows: '输入记录数', in_scope: '范围内记录数', total_points: '总点数', preview_rows: '预览行数',
 };
 
 function parameterValue(value: unknown): string {

@@ -139,6 +139,55 @@ class SampleRasterPointsStep(Step):
     scale: float | None = Field(default=None, ge=0.05, le=5000, description="Omit to read at the raster's native scale")
 
 
+Column = Annotated[str, Field(min_length=1, max_length=100)]
+
+
+class ReadFeatureRowsStep(Step):
+    op: Literal["read_feature_rows"]
+    asset: AssetId | None = Field(default=None, description="Attached vector, point set or table ID")
+    source: Literal["current"] | None = Field(default=None, description="Use only for a request referring to the current conversation's saved point set")
+    split: Literal["training", "validation"] | None = Field(default=None, description="Filter to an explicitly requested split of saved points")
+
+    @model_validator(mode="after")
+    def validate_source(self):
+        if bool(self.asset) == bool(self.source):
+            raise ValueError("Supply one attached asset or the explicitly referenced current point set")
+        return self
+
+
+class RasterValue(AnalysisInput):
+    band: Band | None = Field(default=None, description="Leave empty only for an unambiguous single-band raster")
+    field: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$", description="New column to hold this raster value")
+
+
+class ExtractRasterValuesStep(Step):
+    op: Literal["extract_raster_values"]
+    raster: NodeId = Field(description="Earlier single-image raster node")
+    rows: NodeId = Field(description="Earlier point rows. Preserve their existing properties and geometry.")
+    values: list[RasterValue] = Field(min_length=1, max_length=10)
+    scale: float | None = Field(default=None, ge=0.05, le=5000, description="Defaults to the raster's analysis grid")
+    show_table: bool = Field(default=False, description="Also deliver point-by-point values when consumed by a later step")
+
+    @model_validator(mode="after")
+    def validate_fields(self):
+        if len({item.field for item in self.values}) != len(self.values):
+            raise ValueError("Use distinct output field names")
+        return self
+
+
+class CompareLabelsStep(Step):
+    op: Literal["compare_labels"]
+    rows: NodeId = Field(description="Earlier rows containing two paired categorical columns")
+    reference_field: Column
+    prediction_field: Column
+
+    @model_validator(mode="after")
+    def validate_fields(self):
+        if self.reference_field == self.prediction_field:
+            raise ValueError("Use distinct reference and prediction fields")
+        return self
+
+
 class AnnualEviStep(Step):
     op: Literal["annual_evi"]
     year: int | None = Field(default=None, ge=2019, le=2100)
@@ -251,7 +300,7 @@ class AssessStep(Step):
 AnalysisStep = Annotated[
     RasterStep | ReuseRasterStep | AssetRasterStep | AssetTableStep | ReadPointStep | SampleRasterPointsStep | AnnualEviStep | TransformStep | StatsStep | GroupStatsStep | PointsStep
     | ImportPointsStep | FeaturesStep | TrainStep | ClassifyStep | AssessStep | ShowRasterStep
-    | ZonalClassStatsStep | SelectZoneStep | StratifiedSampleStep,
+    | ZonalClassStatsStep | SelectZoneStep | StratifiedSampleStep | ReadFeatureRowsStep | ExtractRasterValuesStep | CompareLabelsStep,
     Field(discriminator="op"),
 ]
 
@@ -262,6 +311,7 @@ OUTPUT_KIND = {
     "read_point": "table", "sample_raster_points": "table", "assess": "table", "classify": "raster",
     "show_raster": "map",
     "zonal_class_stats": "zone_stats", "select_zone": "zone", "stratified_sample": "points",
+    "read_feature_rows": "feature_rows", "extract_raster_values": "feature_rows", "compare_labels": "table",
 }
 INPUT_KIND = {
     "derive": {"raster": "raster"}, "stats": {"raster": "raster"}, "sample_raster_points": {"raster": "raster"},
@@ -271,6 +321,7 @@ INPUT_KIND = {
     "show_raster": {"raster": "raster"},
     "zonal_class_stats": {"raster": "raster"}, "select_zone": {"from_stats": "zone_stats"},
     "stratified_sample": {"zone": "zone"},
+    "extract_raster_values": {"raster": "raster", "rows": "feature_rows"}, "compare_labels": {"rows": "feature_rows"},
 }
 
 
@@ -300,7 +351,7 @@ class AnalysisPlan(AnalysisInput):
         if sum(isinstance(step, (ImportPointsStep, StratifiedSampleStep)) for step in self.steps) > 1 and any(
                 isinstance(step, StratifiedSampleStep) for step in self.steps):
             raise ValueError("Only one new point set can be saved per analysis when using stratified_sample")
-        if not any(step.op in {"stats", "group_stats", "classify", "assess", "annual_evi", "import_points", "asset_table", "read_point", "sample_raster_points", "show_raster", "zonal_class_stats", "select_zone", "stratified_sample"} for step in self.steps):
+        if not any(step.op in {"stats", "group_stats", "classify", "assess", "annual_evi", "import_points", "asset_table", "read_point", "sample_raster_points", "show_raster", "zonal_class_stats", "select_zone", "stratified_sample", "extract_raster_values", "compare_labels"} for step in self.steps):
             raise ValueError("Include an explicit output, such as show_raster for a map or stats for a table")
         if self.chart and not any(step.op in {"stats", "group_stats", "asset_table", "assess", "sample_raster_points", "zonal_class_stats", "stratified_sample"} for step in self.steps):
             raise ValueError("A chart needs a table-producing step, such as stats")

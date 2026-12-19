@@ -1,0 +1,281 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Workbench 后端架构与审查</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#19344a;font:16px/1.72 system-ui,"PingFang SC",sans-serif}main,nav{max-width:1270px;margin:auto;padding:0 3%}header{background:#15334c;color:white}header main{padding-block:38px}h1{font-size:clamp(28px,4vw,46px);line-height:1.25;margin:10px 0}h2{font-size:26px;margin:0 0 14px}h3{color:#006c65;margin:18px 0 4px}p{margin:6px 0 12px}small,aside{color:#526981}header small{color:#91dfcf;letter-spacing:2px}nav{display:flex;gap:24px;overflow:auto;white-space:nowrap;background:#fff;position:sticky;top:0;z-index:1;padding-block:12px;border-bottom:1px solid #ccd8e0}a{color:#185790;text-decoration:none;font-weight:600}section{scroll-margin-top:67px;background:white;padding:clamp(14px,3vw,34px);border-radius:14px;margin:22px 0}button,input{font:inherit;padding:6px 14px;border:1px solid #bed0dc;border-radius:7px;background:white;color:#185790}button{cursor:pointer}button:hover,a:hover{color:#00796d;background:#ecfaf6}#frame,.scroll{overflow:auto}#frame{max-height:80vh;margin-top:14px;overscroll-behavior:contain}svg{display:block;width:100%;height:auto}table{border-collapse:collapse;width:100%;font-size:15px}th,td{padding:11px;text-align:left;border-bottom:1px solid #dde5eb;vertical-align:top}th{background:#eef4f8}code{font:14px Menlo,monospace;color:#155691;overflow-wrap:anywhere}td code{white-space:nowrap}aside{padding:14px 18px;background:#f2f7fa;border-left:4px solid #3973a0}strong{color:#90401f}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:0 24px}#ops td:nth-child(2){min-width:185px}#ops td:last-child{min-width:235px}#ops tr:hover{background:#effaf6}summary{cursor:pointer;color:#185790;font-weight:bold}details{margin:14px 0}footer{padding:0 0 36px}
+@media print{nav,button,input,#zoom{display:none}body,header{background:white;color:#15334c}section,main{padding:0}#frame,.scroll{max-height:none;overflow:visible}svg{width:100%!important}tr,aside{break-inside:avoid}#map{break-before:page;break-after:page}body,td,code{font-size:11px}}
+</style>
+<header><main><small>GEE AGENT   /   WORKBENCH   ·   2026.12.19</small><h1>从一句请求到可核对的地理结果</h1>新版工作台后端架构与审查　·　ead7a80 + 本地未提交变更　·　只读分析</main></header>
+<nav><a href="#map">后端总图</a><a href="#routes">规划路由</a><a href="#ops">算子字典</a><a href="#state">状态与记忆</a><a href="#trace">运行实例</a><a href="#review">审查决策</a><a href="#evidence">证据</a></nav>
+<main><section><h2>先看谁决定任务完成</h2>
+<p>模型选择动作并填写参数。Python 负责检查参数、组织计算和写入结果。前端再从 Run 中选取展示内容。<strong>当前最值得补的是用户目标与最终产物之间的核对。</strong> 一次计划修正可以让执行成功，却仍漏掉用户要的数值。</p>
+<p>三个地方值得优先看。① 交付检查只覆盖部分任务，图表还依赖表格顺序。② 登记任务返回通用计划时少走一次范围检查。③ <code>complete</code> 只描述运行结束，分类精度是否达标另看 <code>quality</code>。下方实例区分了实际记录、离线实验和推断。</p></section>
+<section id="map"><h2>后端总图</h2><button onclick="scale(-25)">缩小</button> <button onclick="scale(25)">放大</button> <button onclick="scale(0)">适合宽度</button> <span id="zoom">100%</span>　<a href="workbench-architecture.svg">打开独立 SVG ↗</a>
+<div id="frame"><svg xmlns="http://www.w3.org/2000/svg" width="1740" height="1790" viewBox="0 0 1740 1790" role="img" aria-label="新版 Workbench 后端架构图"><defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#526981"/></marker></defs>
+<style>text{font-family:Arial,"PingFang SC","Microsoft Yahei",sans-serif;fill:#142f47} .code{font-family:Menlo,Consolas,monospace}</style><rect width="1740" height="1790" fill="#f2f5f8"/>
+<text x="60" y="57" font-size="35" font-weight="700" style="fill:#16354d" class="">Workbench   /   新版 Agent 后端架构</text>
+<text x="60" y="91" font-size="19" font-weight="400" style="fill:#16354d" class="">一次请求生成一个 Run。模型选择动作，Python 执行并记录产物。沿实线读控制流，沿虚线读修正或跨轮复用。</text>
+<text x="1400" y="54" font-size="16" font-weight="600" style="fill:#245baa" class="">2026.12.19    /    ead7a80 + WIP</text>
+<text x="60" y="136" font-size="19" font-weight="700" style="fill:#16354d" class="">01    请求、状态与上下文     /     每次提交都从左向右走一遍</text>
+<path d="M368 243h20" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M696 243h20" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1024 243h20" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1352 222h20" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="7 6" marker-end="url(#arr)"/>
+<path d="M1372 282h-20" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="7 6" marker-end="url(#arr)"/>
+<rect x="60" y="155" width="308" height="180" fill="white" rx="11" stroke="#c5d2dd"/><rect x="61" y="167" width="5" height="24" rx="2" fill="#245baa"/>
+<text x="77" y="186" font-size="20" font-weight="700" style="fill:#245baa" class="">工作台与 FastAPI</text>
+<text x="77" y="216" font-size="17" font-weight="400" style="fill:#16354d" class="">POST /api/workbench/runs</text>
+<text x="77" y="241" font-size="17" font-weight="400" style="fill:#16354d" class="">托管模式先校验会话、项目归属</text>
+<text x="77" y="266" font-size="17" font-weight="400" style="fill:#16354d" class="">写请求校验 Origin，绑定工作区</text>
+<text x="77" y="291" font-size="17" font-weight="400" style="fill:#16354d" class="">earth_scope 传递 EE 身份</text>
+<text x="77" y="316" font-size="16.4" font-weight="400" style="fill:#16354d" class="">资产面板另走 /assets 等读写接口</text>
+<rect x="388" y="155" width="308" height="180" fill="white" rx="11" stroke="#c5d2dd"/><rect x="389" y="167" width="5" height="24" rx="2" fill="#245baa"/>
+<text x="405" y="186" font-size="20" font-weight="700" style="fill:#245baa" class="">State Management</text>
+<text x="405" y="216" font-size="17" font-weight="400" style="fill:#16354d" class="">new_run 先保存 queued</text>
+<text x="405" y="241" font-size="16.9" font-weight="400" style="fill:#16354d" class="">HTTP 202 + BackgroundTasks</text>
+<text x="405" y="266" font-size="17" font-weight="400" style="fill:#16354d" class="">execute_run 进入 running</text>
+<text x="405" y="291" font-size="17" font-weight="400" style="fill:#16354d" class="">RunContext 记录步骤与模型用量</text>
+<text x="405" y="316" font-size="17" font-weight="400" style="fill:#16354d" class="">步骤开始、结束及最终状态落库</text>
+<rect x="716" y="155" width="308" height="180" fill="white" rx="11" stroke="#c5d2dd"/><rect x="717" y="167" width="5" height="24" rx="2" fill="#70499a"/>
+<text x="733" y="186" font-size="20" font-weight="700" style="fill:#70499a" class="">Context Management</text>
+<text x="733" y="216" font-size="17" font-weight="400" style="fill:#16354d" class="">最多回看 3 个父 Run</text>
+<text x="733" y="241" font-size="15.6" font-weight="400" style="fill:#16354d" class="">逐轮截取用户 600 / 助手 450 字符</text>
+<text x="733" y="266" font-size="17" font-weight="400" style="fill:#16354d" class="">附件摘要、图形、当前样本与栅格</text>
+<text x="733" y="291" font-size="17" font-weight="400" style="fill:#16354d" class="">选区、产品、可操作图层</text>
+<text x="733" y="316" font-size="17" font-weight="400" style="fill:#16354d" class="">显式传入空附件列表可清空继承</text>
+<rect x="1044" y="155" width="308" height="180" fill="white" rx="11" stroke="#c5d2dd"/><rect x="1045" y="167" width="5" height="24" rx="2" fill="#245baa"/>
+<text x="1061" y="186" font-size="20" font-weight="700" style="fill:#245baa" class="">规划与工具选择</text>
+<text x="1061" y="216" font-size="16" font-weight="600" style="fill:#245baa" class="code">_dispatch → choose_tool</text>
+<text x="1061" y="241" font-size="16.4" font-weight="400" style="fill:#16354d" class="">DeepSeek Flash · 强制工具调用</text>
+<text x="1061" y="266" font-size="15.3" font-weight="400" style="fill:#16354d" class="">Pydantic 校验 · 默认精简 schema</text>
+<text x="1061" y="291" font-size="17" font-weight="400" style="fill:#16354d" class="">11 个常驻动作，有图层时加 1 个</text>
+<text x="1061" y="316" font-size="17" font-weight="400" style="fill:#16354d" class="">通常只接受一个可执行动作</text>
+<rect x="1372" y="155" width="308" height="180" fill="white" rx="11" stroke="#c5d2dd"/><rect x="1373" y="167" width="5" height="24" rx="2" fill="#aa421d"/>
+<text x="1389" y="186" font-size="20" font-weight="700" style="fill:#aa421d" class="">Recovery  /  规划期</text>
+<text x="1389" y="216" font-size="17" font-weight="400" style="fill:#16354d" class="">首次计划或工具错误可重选一次</text>
+<text x="1389" y="241" font-size="17" font-weight="400" style="fill:#16354d" class="">漏交付时收窄到分析工具</text>
+<text x="1389" y="266" font-size="17" font-weight="400" style="fill:#16354d" class="">已有计划但范围有误时</text>
+<text x="1389" y="291" font-size="16" font-weight="600" style="fill:#aa421d" class="code">repair_regions</text>
+<text x="1389" y="316" font-size="17" font-weight="400" style="fill:#16354d" class="">只改范围并重新检查，仍错则退出</text>
+<path d="M1198 335V391H214V415" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1198 391H542V415" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1198 391H870V415" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1198 391H1198V415" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1198 391H1526V415" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<text x="60" y="372" font-size="19" font-weight="700" style="fill:#16354d" class="">02    工具面板     /     五列是可选路径，标有「交付」的分支直接汇入第 05 层</text>
+<rect x="60" y="415" width="308" height="272" fill="white" rx="11" stroke="#c5d2dd"/><rect x="61" y="427" width="5" height="24" rx="2" fill="#006c65"/>
+<text x="77" y="446" font-size="20" font-weight="700" style="fill:#006c65" class="">对话与检查   →   交付</text>
+<text x="77" y="476" font-size="16" font-weight="600" style="fill:#006c65" class="code">answer_direct</text>
+<text x="77" y="501" font-size="16" font-weight="600" style="fill:#006c65" class="code">workspace_help</text>
+<text x="77" y="526" font-size="16" font-weight="600" style="fill:#006c65" class="code">inspect_assets</text>
+<text x="77" y="551" font-size="16" font-weight="600" style="fill:#006c65" class="code">inspect_sample_points</text>
+<text x="77" y="576" font-size="16" font-weight="600" style="fill:#006c65" class="code">clarify</text>
+<text x="77" y="601" font-size="17" font-weight="400" style="fill:#16354d" class="">直接回答、能力说明、只读检查</text>
+<text x="77" y="626" font-size="17" font-weight="400" style="fill:#16354d" class="">澄清进入 needs_input</text>
+<text x="77" y="651" font-size="17" font-weight="400" style="fill:#16354d" class="">可返回候选图形供下一轮选择</text>
+<rect x="388" y="415" width="308" height="272" fill="white" rx="11" stroke="#c5d2dd"/><rect x="389" y="427" width="5" height="24" rx="2" fill="#006c65"/>
+<text x="405" y="446" font-size="20" font-weight="700" style="fill:#006c65" class="">资料核查   →   交付或制图</text>
+<text x="405" y="476" font-size="16" font-weight="600" style="fill:#006c65" class="code">research_gee</text>
+<text x="405" y="501" font-size="16" font-weight="600" style="fill:#006c65" class="code">research_and_show_map</text>
+<text x="405" y="526" font-size="17" font-weight="400" style="fill:#16354d" class="">最多查询 4 项 EE 官方资料</text>
+<text x="405" y="551" font-size="16" font-weight="600" style="fill:#006c65" class="code">answer_from_sources</text>
+<text x="405" y="576" font-size="17" font-weight="400" style="fill:#16354d" class="">检查使用的来源编号，保存引用</text>
+<text x="405" y="601" font-size="17" font-weight="400" style="fill:#16354d" class="">纯问答交付文本与来源</text>
+<text x="405" y="626" font-size="17" font-weight="400" style="fill:#16354d" class="">制图可沿用首轮 MapPlan</text>
+<text x="405" y="651" font-size="17" font-weight="400" style="fill:#16354d" class="">或在证据回答阶段补出计划</text>
+<rect x="716" y="415" width="308" height="272" fill="white" rx="11" stroke="#c5d2dd"/><rect x="717" y="427" width="5" height="24" rx="2" fill="#245baa"/>
+<text x="733" y="446" font-size="20" font-weight="700" style="fill:#245baa" class="">通用分析与地图</text>
+<text x="733" y="476" font-size="16" font-weight="600" style="fill:#245baa" class="code">execute_analysis_plan</text>
+<text x="733" y="501" font-size="17" font-weight="400" style="fill:#16354d" class="">AnalysisPlan · 1–9 步</text>
+<text x="733" y="526" font-size="17" font-weight="400" style="fill:#16354d" class="">输入输出有类型，最多 4 个区域</text>
+<text x="733" y="551" font-size="16" font-weight="600" style="fill:#245baa" class="code">show_map</text>
+<text x="733" y="576" font-size="17" font-weight="400" style="fill:#16354d" class="">MapPlan · 2–9 步</text>
+<text x="733" y="601" font-size="17" font-weight="400" style="fill:#16354d" class="">仅栅格准备和显示，禁止图表</text>
+<text x="733" y="626" font-size="16" font-weight="600" style="fill:#245baa" class="code">raster_display</text>
+<text x="733" y="651" font-size="17" font-weight="400" style="fill:#16354d" class="">仅有图层时检查或改样式 → 交付</text>
+<rect x="1044" y="415" width="308" height="272" fill="white" rx="11" stroke="#c5d2dd"/><rect x="1045" y="427" width="5" height="24" rx="2" fill="#aa421d"/>
+<text x="1061" y="446" font-size="20" font-weight="700" style="fill:#aa421d" class="">显式登记任务</text>
+<text x="1061" y="476" font-size="16" font-weight="600" style="fill:#aa421d" class="code">registered_workflow</text>
+<text x="1061" y="501" font-size="17" font-weight="400" style="fill:#16354d" class="">原文包含引用后再选一次</text>
+<text x="1061" y="526" font-size="16" font-weight="600" style="fill:#aa421d" class="code">preview_scenes</text>
+<text x="1061" y="551" font-size="16" font-weight="600" style="fill:#aa421d" class="code">rank_and_sample_district</text>
+<text x="1061" y="576" font-size="16" font-weight="600" style="fill:#aa421d" class="code">validate_course_samples</text>
+<text x="1061" y="601" font-size="17" font-weight="400" style="fill:#16354d" class="">上述动作直接交付，亦可 clarify</text>
+<text x="1061" y="626" font-size="16" font-weight="600" style="fill:#aa421d" class="code">execute_analysis_plan</text>
+<text x="1061" y="651" font-size="17" font-weight="400" style="fill:#16354d" class="">此出口直接进入执行器   ↓</text>
+<rect x="1372" y="415" width="308" height="272" fill="white" rx="11" stroke="#c5d2dd"/><rect x="1373" y="427" width="5" height="24" rx="2" fill="#006c65"/>
+<text x="1389" y="446" font-size="20" font-weight="700" style="fill:#006c65" class="">事件搜索   →   交付</text>
+<text x="1389" y="476" font-size="16" font-weight="600" style="fill:#006c65" class="code">find_event_and_show</text>
+<text x="1389" y="501" font-size="17" font-weight="400" style="fill:#16354d" class="">核实区域、年份、时间容差</text>
+<text x="1389" y="526" font-size="17" font-weight="400" style="fill:#16354d" class="">并行查询源与目标集合目录</text>
+<text x="1389" y="551" font-size="16" font-weight="600" style="fill:#006c65" class="code">verify_event_quality</text>
+<text x="1389" y="576" font-size="17" font-weight="400" style="fill:#16354d" class="">可选核对质量波段</text>
+<text x="1389" y="601" font-size="16" font-weight="600" style="fill:#006c65" class="code">prepare_event_search</text>
+<text x="1389" y="626" font-size="17" font-weight="400" style="fill:#16354d" class="">持续信号 → 匹配同期对照影像</text>
+<text x="1389" y="651" font-size="17" font-weight="400" style="fill:#16354d" class="">发布事件证据与地图图层</text>
+<path d="M542 687V715H520V744" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M870 687V744" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1198 687V744" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<rect x="60" y="744" width="964" height="133" fill="white" rx="11" stroke="#c5d2dd"/><rect x="61" y="756" width="5" height="24" rx="2" fill="#245baa"/>
+<text x="77" y="775" font-size="20" font-weight="700" style="fill:#245baa" class="">03    Verification   /   通用计划进入执行前</text>
+<text x="77" y="805" font-size="17" font-weight="400" style="fill:#16354d" class="">模型参数 → 图引用与类型 → 部分交付物规则 → _authorize_plan → 修正日期与必要输入波段</text>
+<text x="77" y="830" font-size="17" font-weight="400" style="fill:#16354d" class="">核对用户原文、附件、所选区域和历史产物。范围可来自 bbox、place、district、asset、saved 或视野引文。</text>
+<text x="77" y="855" font-size="17" font-weight="400" style="fill:#16354d" class="">交付物检查集中在图表与地图组合、排名分层抽样。资料分支后补的地图另做范围与计划检查。</text>
+<rect x="1044" y="744" width="636" height="133" fill="white" rx="11" stroke="#c5d2dd"/><rect x="1045" y="756" width="5" height="24" rx="2" fill="#aa421d"/>
+<text x="1061" y="775" font-size="20" font-weight="700" style="fill:#aa421d" class="">已复现的分叉   /   登记分支返回通用计划</text>
+<text x="1061" y="805" font-size="17" font-weight="400" style="fill:#16354d" class="">二次选择仍有 Pydantic 校验，但未再调用 _authorize_plan。</text>
+<text x="1061" y="830" font-size="17" font-weight="400" style="fill:#16354d" class="">非原文视野引用可以到达 execute_plan 的参数边界。</text>
+<text x="1061" y="855" font-size="17" font-weight="400" style="fill:#16354d" class="">工作区身份校验及执行器内的资源检查仍然存在。</text>
+<path d="M542 877V899H870V922" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1362 877V899H870V922" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<rect x="60" y="922" width="1620" height="105" fill="white" rx="11" stroke="#c5d2dd"/><rect x="61" y="934" width="5" height="24" rx="2" fill="#245baa"/>
+<text x="77" y="953" font-size="20" font-weight="700" style="fill:#245baa" class="">04    Execution   /   analysis_engine.execute_plan     ·     下方是 23 个可组合算子，每次仅运行计划所选子图</text>
+<text x="77" y="983" font-size="17" font-weight="400" style="fill:#16354d" class="">初始化 EE → 展开实际区域和输入引用 → 依据 INPUT_KIND 计算就绪集合 → 每轮最多 3 线程并发，整轮收齐再推进 → 主线程按完成顺序保存产物</text>
+<text x="77" y="1008" font-size="17" font-weight="400" style="fill:#16354d" class="">失败分支的下游不再就绪，独立分支可继续。最终按计划顺序报告首个失败。部分 EE 调用遇 429 / 500 / 502 / 503 / 504 时，每层包装最多再试一次。</text>
+<path d="M214 1027v26" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M542 1027v26" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M870 1027v26" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1198 1027v26" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1526 1027v26" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<rect x="60" y="1053" width="308" height="222" fill="white" rx="11" stroke="#c5d2dd"/><rect x="61" y="1065" width="5" height="24" rx="2" fill="#245baa"/>
+<text x="77" y="1084" font-size="20" font-weight="700" style="fill:#245baa" class="">栅格构建与显示</text>
+<text x="77" y="1114" font-size="16" font-weight="600" style="fill:#245baa" class="code">raster · asset_raster</text>
+<text x="77" y="1139" font-size="16" font-weight="600" style="fill:#245baa" class="code">reuse_raster · annual_evi</text>
+<text x="77" y="1164" font-size="17" font-weight="400" style="fill:#16354d" class="">↓ raster</text>
+<text x="77" y="1189" font-size="16" font-weight="600" style="fill:#245baa" class="code">derive</text>
+<text x="77" y="1214" font-size="17" font-weight="400" style="fill:#16354d" class="">坡度、NDVI、NDWI、EVI</text>
+<text x="77" y="1239" font-size="16" font-weight="600" style="fill:#245baa" class="code">show_raster</text>
+<text x="77" y="1264" font-size="17" font-weight="400" style="fill:#16354d" class="">↓ map · 图层与瓦片引用</text>
+<rect x="388" y="1053" width="308" height="222" fill="white" rx="11" stroke="#c5d2dd"/><rect x="389" y="1065" width="5" height="24" rx="2" fill="#245baa"/>
+<text x="405" y="1084" font-size="20" font-weight="700" style="fill:#245baa" class="">统计、表与取值</text>
+<text x="405" y="1114" font-size="16" font-weight="600" style="fill:#245baa" class="code">stats · group_stats</text>
+<text x="405" y="1139" font-size="17" font-weight="400" style="fill:#16354d" class="">栅格统计 / 按类别栅格分组</text>
+<text x="405" y="1164" font-size="16" font-weight="600" style="fill:#245baa" class="code">asset_table</text>
+<text x="405" y="1189" font-size="16" font-weight="600" style="fill:#245baa" class="code">read_point</text>
+<text x="405" y="1214" font-size="16" font-weight="600" style="fill:#245baa" class="code">sample_raster_points</text>
+<text x="405" y="1239" font-size="17" font-weight="400" style="fill:#16354d" class="">↓ table · 表格和 CSV</text>
+<text x="405" y="1264" font-size="17" font-weight="400" style="fill:#16354d" class="">图表由前端根据表格绘制</text>
+<rect x="716" y="1053" width="308" height="222" fill="white" rx="11" stroke="#c5d2dd"/><rect x="717" y="1065" width="5" height="24" rx="2" fill="#245baa"/>
+<text x="733" y="1084" font-size="20" font-weight="700" style="fill:#245baa" class="">分区到样本</text>
+<text x="733" y="1114" font-size="16" font-weight="600" style="fill:#245baa" class="code">zonal_class_stats</text>
+<text x="733" y="1139" font-size="17" font-weight="400" style="fill:#16354d" class="">↓ zone_stats</text>
+<text x="733" y="1164" font-size="16" font-weight="600" style="fill:#245baa" class="code">select_zone</text>
+<text x="733" y="1189" font-size="17" font-weight="400" style="fill:#16354d" class="">↓ zone</text>
+<text x="733" y="1214" font-size="16" font-weight="600" style="fill:#245baa" class="code">stratified_sample</text>
+<text x="733" y="1239" font-size="17" font-weight="400" style="fill:#16354d" class="">↓ points · 训练 / 留出点</text>
+<text x="733" y="1264" font-size="17" font-weight="400" style="fill:#16354d" class="">也可输出排名、配额和点图层</text>
+<rect x="1044" y="1053" width="308" height="222" fill="white" rx="11" stroke="#c5d2dd"/><rect x="1045" y="1065" width="5" height="24" rx="2" fill="#245baa"/>
+<text x="1061" y="1084" font-size="20" font-weight="700" style="fill:#245baa" class="">训练、预测与评估</text>
+<text x="1061" y="1114" font-size="16" font-weight="600" style="fill:#245baa" class="code">points · import_points</text>
+<text x="1061" y="1139" font-size="17" font-weight="400" style="fill:#16354d" class="">↓ points + raster</text>
+<text x="1061" y="1164" font-size="16" font-weight="600" style="fill:#245baa" class="code">sample_features</text>
+<text x="1061" y="1189" font-size="17" font-weight="400" style="fill:#16354d" class="">↓ samples</text>
+<text x="1061" y="1214" font-size="16" font-weight="600" style="fill:#245baa" class="code">train_rf</text>
+<text x="1061" y="1239" font-size="17" font-weight="400" style="fill:#16354d" class="">↓ model</text>
+<text x="1061" y="1264" font-size="16" font-weight="600" style="fill:#245baa" class="code">classify · assess</text>
+<rect x="1372" y="1053" width="308" height="222" fill="white" rx="11" stroke="#c5d2dd"/><rect x="1373" y="1065" width="5" height="24" rx="2" fill="#70499a"/>
+<text x="1389" y="1084" font-size="20" font-weight="700" style="fill:#70499a" class="">记录与标签  /  工作树新增</text>
+<text x="1389" y="1114" font-size="16" font-weight="600" style="fill:#70499a" class="code">read_feature_rows</text>
+<text x="1389" y="1139" font-size="17" font-weight="400" style="fill:#16354d" class="">↓ feature_rows + raster</text>
+<text x="1389" y="1164" font-size="16" font-weight="600" style="fill:#70499a" class="code">extract_raster_values</text>
+<text x="1389" y="1189" font-size="17" font-weight="400" style="fill:#16354d" class="">↓ feature_rows</text>
+<text x="1389" y="1214" font-size="16" font-weight="600" style="fill:#70499a" class="code">compare_labels</text>
+<text x="1389" y="1239" font-size="17" font-weight="400" style="fill:#16354d" class="">↓ table · 混淆矩阵与精度</text>
+<text x="1389" y="1264" font-size="17" font-weight="400" style="fill:#16354d" class="">记录暂不能直连 train_rf</text>
+<path d="M214 1275v25" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M542 1275v25" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M870 1275v25" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1198 1275v25" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1526 1275v25" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<rect x="60" y="1300" width="1620" height="48" rx="9" fill="#16354d"/>
+<text x="82" y="1331" font-size="19" font-weight="600" style="fill:white" class="">05    所有路径汇入 WorkbenchRun     /     reply · action · intent · steps · tables · layers · rasters · sources · quality · error_code · model_usage</text>
+<path d="M322 1348v28" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M870 1348v28" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<path d="M1418 1348v28" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="none" marker-end="url(#arr)"/>
+<rect x="60" y="1376" width="524" height="178" fill="white" rx="11" stroke="#c5d2dd"/><rect x="61" y="1388" width="5" height="24" rx="2" fill="#006c65"/>
+<text x="77" y="1407" font-size="20" font-weight="700" style="fill:#006c65" class="">Verification   /   分开读三种结果</text>
+<text x="77" y="1437" font-size="17" font-weight="400" style="fill:#16354d" class="">运行状态    complete / needs_input / failed</text>
+<text x="77" y="1462" font-size="17" font-weight="400" style="fill:#16354d" class="">交付检查    表是否生成、月序列是否有效等</text>
+<text x="77" y="1487" font-size="17" font-weight="400" style="fill:#16354d" class="">科学质量    assess → OA、Kappa、类别支持与阈值</text>
+<text x="77" y="1512" font-size="17" font-weight="400" style="fill:#16354d" class="">complete 可以与 below_threshold 同时出现。</text>
+<text x="77" y="1537" font-size="17" font-weight="400" style="fill:#16354d" class="">资料引用可核对，数值正确性仍需单独验证。</text>
+<rect x="608" y="1376" width="524" height="178" fill="white" rx="11" stroke="#c5d2dd"/><rect x="609" y="1388" width="5" height="24" rx="2" fill="#70499a"/>
+<text x="625" y="1407" font-size="20" font-weight="700" style="fill:#70499a" class="">Memory   /   工作区 SQLite</text>
+<text x="625" y="1437" font-size="17" font-weight="400" style="fill:#16354d" class="">workbench_runs 存 Run 快照、计划、步骤和表</text>
+<text x="625" y="1462" font-size="17" font-weight="400" style="fill:#16354d" class="">workbench_points 存样本及划分</text>
+<text x="625" y="1487" font-size="17" font-weight="400" style="fill:#16354d" class="">workbench_rasters 存表达式、投影和范围</text>
+<text x="625" y="1512" font-size="17" font-weight="400" style="fill:#16354d" class="">workspace_assets 存资产及来源引用</text>
+<text x="625" y="1537" font-size="17" font-weight="400" style="fill:#16354d" class="">后续请求通过父链、显式引用或 latest 找回输入。</text>
+<rect x="1156" y="1376" width="524" height="178" fill="white" rx="11" stroke="#c5d2dd"/><rect x="1157" y="1388" width="5" height="24" rx="2" fill="#006c65"/>
+<text x="1173" y="1407" font-size="20" font-weight="700" style="fill:#006c65" class="">交付与恢复   /   工作台轮询</text>
+<text x="1173" y="1437" font-size="17" font-weight="400" style="fill:#16354d" class="">GET /runs/{id} 读状态、步骤、回答和证据</text>
+<text x="1173" y="1462" font-size="17" font-weight="400" style="fill:#16354d" class="">按需读取 CSV、点、栅格、样式与 PNG 瓦片</text>
+<text x="1173" y="1487" font-size="17" font-weight="400" style="fill:#16354d" class="">AgentPane 默认用最后一张表尝试绘图</text>
+<text x="1173" y="1512" font-size="17" font-weight="400" style="fill:#16354d" class="">用户补充信息 → 带 parent_run_id 新建 Run</text>
+<text x="1173" y="1537" font-size="17" font-weight="400" style="fill:#16354d" class="">持久化快照可回看，后台任务没有自动断点续跑。</text>
+<path d="M870 1554V1590H26V244H60" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="7 6" marker-end="url(#arr)"/>
+<path d="M1418 1554V1590H870" fill="none" stroke="#526981" stroke-width="2" stroke-dasharray="7 6" marker-end="url(#arr)"/>
+<text x="60" y="1637" font-size="21" font-weight="700" style="fill:#16354d" class="">阅读提示</text>
+<text x="60" y="1672" font-size="18" font-weight="400" style="fill:#16354d" class="">蓝色表示规划和计算，绿色表示直接交付或验证，紫色表示上下文和可复用数据，橙色标出修正与需要关注的入口。</text>
+<text x="60" y="1707" font-size="18" font-weight="400" style="fill:#16354d" class="">模型只在受限阶段继续选择工具。分析图中的箭头表示类型依赖，运行时还会读取工作区附件、样本、范围和 Earth Engine。</text>
+<text x="60" y="1742" font-size="17" font-weight="400" style="fill:#70499a" class="">审查范围仅含新版 Workbench。版本为本地工作树快照，包含未提交的 feature_rows 路径。详细证据与回归建议见配套 HTML。</text>
+</svg></div></section>
+<section id="routes"><h2>规划路由与工具面板</h2>
+<p><code>execute_run → _conversation → _dispatch → choose_tool</code>。首轮系统消息拼入结构化上下文，随后送入短历史和最新请求。模型为 deepseek-flash，关闭 thinking，首选动作上限 1500 tokens，HTTP 超时参数 30 秒。默认使用精简工具定义，<code>GEE_WORKBENCH_FULL_SCHEMA=1</code> 可切换首层定义。两种模式都用 Pydantic 校验返回值。</p>
+<aside>读日志时先找 <code>steps</code>。<code>action</code> 与 <code>intent</code> 在选定动作后写入。登记任务只保存第二次选出的动作，规划失败也可能没有 action。intent 是动作的归类，无法单独还原路由过程。</aside>
+<div class="grid"><div><h3>回答、只读检查与澄清</h3>
+<p><code>answer_direct</code> 用于对话和稳定概念。<code>workspace_help</code> 由后端回答身份、能力、可见性，可合并同名只读请求。<code>inspect_assets</code> 查实际目录元数据。<code>inspect_sample_points</code> 检查 current / latest 的点数或训练准备情况。<code>clarify</code> 可让用户选择绘图中的具体要素。</p></div>
+<div><h3>查资料，或查完再画图</h3><p><code>research_gee</code> 和 <code>research_and_show_map</code> 查 guide、API、dataset、catalog，优先提取请求中的方法名。<code>answer_from_sources</code> 需至少返回一个可用来源编号。无文档或无有效引用会失败。证据回答可修正一次，地图沿用已提交计划或由证据阶段补出。</p></div>
+<div><h3>计算、制图与改样式</h3><p><code>execute_analysis_plan</code> 支持多种交付。<code>show_map</code> 只可用 raster、asset_raster、reuse_raster、derive、annual_evi、show_raster，所有步骤都必须服务于显示。只有上下文含 map_layers 时才提供 <code>raster_display</code>，可 inspect、true_color、bands、brighten、darken，沿用原影像、范围、掩膜和时段。</p></div>
+<div><h3>跨传感器事件搜索</h3><p><code>find_event_and_show</code> 先检查日期、位置、容差，再读取一个源集合与一至两个目标集合的官方元数据。方法选择最多两轮。首轮可用 <code>verify_event_quality</code> 核对未确认质量波段，<code>prepare_event_search</code> 选信号与对照波段。专用服务寻找连续有效候选、核对观测、匹配场景并发布图层。</p></div>
+<div><h3>显式登记任务</h3><p><code>registered_workflow</code> 要求 reference 是用户原文子串，随后开放五个选择。<code>preview_scenes</code> 预览场景，<code>rank_and_sample_district</code> 排名抽样，可另选课程验证，<code>validate_course_samples</code> 使用指定验证数据，另可选通用分析或澄清。登记引用判断本身只核对文本。已连接 EVI 的复用也可能由普通规划直接处理。</p></div>
+<div><h3>多调用与修正</h3><p>除同名帮助合并外，首层允许把资料查询与 show_map 合成一次请求，也允许组合已有的查资料制图请求与相容的 show_map。其他多调用组合会触发参数错误。首次 plan_invalid、deepseek_invalid_tool、region_required、deliverables_missing 可进入修正。范围专修使用 <code>repair_regions</code>，常规重选会带回错误信息。</p></div></div>
+<small>入口见 agents/workbench.py 的 ACTIONS、DISPLAY_ACTIONS、REGISTERED_ACTIONS、_combine_dispatch 和 execute_run。内部工具只在对应阶段暴露。</small></section>
+<section id="ops"><h2>23 个算子如何接起来</h2><p>输入列按 <code>INPUT_KIND</code> 展示字段与前置节点类型。横线表示没有图内前置引用，仍可能依赖外部资产、日期、区域或父轮结果。输出列是图中的类型，某些算子还会额外写表或图层。每个 ID 唯一，只能引用更早的节点。</p>
+<input id="filter" placeholder="筛选名称、类型或用途" aria-label="筛选算子">　<span id="count">23 / 23</span><div class="scroll"><table><thead><tr><th>op</th><th>图内输入</th><th>输出</th><th>用途与外部依赖</th></tr></thead><tbody><tr><td><code>raster</code></td><td>—</td><td>raster</td><td>公开数据集和波段，按单期、月或年合成</td></tr><tr><td><code>reuse_raster</code></td><td>—</td><td>raster</td><td>用最近栅格 Run 的 artifact ID 恢复表达式</td></tr><tr><td><code>annual_evi</code></td><td>—</td><td>raster</td><td>已连接产品或登记年度植被流程</td></tr><tr><td><code>derive</code></td><td>raster → raster</td><td>raster</td><td>坡度 / NDVI / NDWI / EVI</td></tr><tr><td><code>points</code></td><td>—</td><td>points</td><td>当前会话、工作区最新或已附加的点集</td></tr><tr><td><code>import_points</code></td><td>—</td><td>points</td><td>按资产路径和标签字段导入，保留或划分训练与留出组</td></tr><tr><td><code>sample_features</code></td><td>raster → raster + points → points</td><td>samples</td><td>按波段和尺度取训练与验证特征，检查像元重叠</td></tr><tr><td><code>train_rf</code></td><td>samples → samples</td><td>model</td><td>用训练组拟合随机森林</td></tr><tr><td><code>stats</code></td><td>raster → raster</td><td>table</td><td>区域统计，兼容表可合并</td></tr><tr><td><code>group_stats</code></td><td>raster → raster + categories → raster</td><td>table</td><td>按类别栅格分组统计另一栅格</td></tr><tr><td><code>asset_raster</code></td><td>—</td><td>raster</td><td>附加的影像或集合，支持合成</td></tr><tr><td><code>asset_table</code></td><td>—</td><td>table</td><td>附加表格或已保存图表的源表</td></tr><tr><td><code>read_point</code></td><td>—</td><td>table</td><td>引用图层与点，读取一个位置</td></tr><tr><td><code>sample_raster_points</code></td><td>raster → raster</td><td>table</td><td>引用点资产，批量读取栅格值</td></tr><tr><td><code>assess</code></td><td>model → model</td><td>table</td><td>用模型携带的留出集评估，写入 quality</td></tr><tr><td><code>classify</code></td><td>model → model + raster → raster</td><td>raster</td><td>用拟合模型生成分类栅格</td></tr><tr><td><code>show_raster</code></td><td>raster → raster</td><td>map</td><td>生成图层、图例、显示范围与瓦片引用</td></tr><tr><td><code>zonal_class_stats</code></td><td>raster → raster</td><td>zone_stats</td><td>类别栅格配附加分区，计算面积与类别数</td></tr><tr><td><code>select_zone</code></td><td>from_stats → zone_stats</td><td>zone</td><td>按排序规则选择一个区，保留来源与网格</td></tr><tr><td><code>stratified_sample</code></td><td>zone → zone</td><td>points</td><td>继承所选区的几何、类别、网格与排除规则</td></tr><tr><td><code>read_feature_rows</code></td><td>—</td><td>feature_rows</td><td>附加表、点、矢量或当前点集，生成记录</td></tr><tr><td><code>extract_raster_values</code></td><td>raster → raster + rows → feature_rows</td><td>feature_rows</td><td>按记录提取波段值并保留源字段</td></tr><tr><td><code>compare_labels</code></td><td>rows → feature_rows</td><td>table</td><td>对照参考与预测字段，生成混淆矩阵及分类精度</td></tr></tbody></table></div>
+<p>例如，同一时段的 NDVI 地图和均值表可以共用 <code>raster → derive</code>，再分出 <code>show_raster</code> 和 <code>stats</code>。如果地图要最近一景、曲线要过去六个完整月，应该分别准备栅格源，再把月序列交给统计步骤。chart 是计划字段，只选 line 或 bar。</p></section>
+<section id="state"><h2>状态、上下文、执行与记忆</h2>
+<div class="grid"><div><h3>谁保存状态</h3><p>托管请求走 <code>/api/workbench/w/{workspace_id}/…</code>，中间件校验后改写路径，绑定数据库和 Earth Engine 项目凭据。本地默认库为 data/lab2.sqlite3。请求消息限制 1–2400 字符。提交时先保存 queued，后台开始后置 running，随步骤与最终保存写入 SQLite。TaskStep 另有 running、complete、failed。</p></div>
+<div><h3>模型能看见什么</h3><p>从父链回看最多三轮，按时间正序发送截短文本，另外找最近样本和含栅格的 Run。附件未传时继承父轮，传 [] 清空。资产摘要含 ID、波段、字段、点数或绘图要素。当前栅格、可操作图层和被选图层用途不同。仅有视野坐标通常不足以授权用它限定分析。</p></div>
+<div><h3>执行器如何推进</h3><p>先解析地名、行政区、选中几何或保存范围。每批以已有输出快照计算所有就绪节点，在线程池中传递 EE 上下文。主线程按完成先后写入表、样本或栅格。慢节点会延迟下一批，即使另一条支路已就绪。训练模型与中间特征保存在当次执行内存，跨轮主要复用已存产物。</p></div>
+<div><h3>如何跨轮复用</h3><p>SQLite 存 Run JSON、点集和可恢复的 EE 栅格表达式。复用表达式仍可能触发远端计算。current 追随会话，latest 按工作区内有点记录的 Run 创建时间选取，asset 指向明确附件。会话列表和 ancestors 可回看更长历史。短期读取缓存仅减少访问成本。主调度路径未见每轮自动检索案例库或从历史成绩学习。</p></div>
+<div><h3>失败后保留什么</h3><p>计划未通过时通常不执行。计算阶段一个节点失败，其他独立分支仍可保存结果。图表无表、月序列不足等后置检查也可能使整轮失败。EE 暂态异常在包装处等待 0.4 秒再试，嵌套包装不能视作全局只有一次重试。401 / 403 转为授权或访问错误。后台进程中断后，未见自动接手未完成 Run 的消费者。</p></div>
+<div><h3>什么时候等用户</h3><p>主动 clarify 或下列错误进入 needs_input，其他未处理异常归 failed。用户补充信息时新建子 Run，模型重新选择动作。</p><small>region_required · point_required · dates_required · map_period_missing · event_dates_required · registered_reference_required · sample_reference_missing · raster_reference_missing · evi_reference_missing · map_layer_required · display_bands_required</small></div></div></section>
+
+<section id="trace"><h2>沿四次运行看系统行为</h2>
+<h3>实录 A　分类与评估都执行完，质量未达标</h3><p>本地 workbench_runs，ID 前缀 5c04b7a8。一次模型调用选中通用分析。<code>points(current)</code> 与 2023 年 Sentinel-2 四波段合成可并发。<code>sample_features</code> 按 10 米取值，再用 35 棵树、seed 42 训练。<code>classify</code> 和 <code>assess</code> 分别交付分类和留出评估。最终 1 个图层、2 张表，运行 complete，质量 below_threshold，计划要求最低总体精度 0.8。这个例子说明质量字段应单独保留。</p>
+<h3>实录 B　计划修正成功，所需数值仍然缺失</h3><p>CBGB 32 要求农田平均 NDVI。首次计划缺明确输出。第二次给出 <code>raster → derive → show_raster</code>，通过结构校验，1 个图层、0 张表。另一个例子 CBGB 02 要求建成区面积，却走 research_gee，完成资料回答后结束。两者分别暴露了修正目标和动作选择的问题。</p>
+<h3>实录 C　缺范围，停止等待用户</h3><p>CBGB 01 已选通用分析，解析 Ahmedabad boundary 时没有找到合适视野，记录 region_required 并进入 needs_input。错误发生在地名解析阶段，首轮规划参数已经通过。仅检查工具调用是否成功会漏掉这一层。</p>
+<h3>离线回归 D　一个支路失败，另一个仍交表</h3><p>test_failure_preserves_independent_output 模拟两条高程支路。请求不存在的 B8 时返回 unsupported_band，该支路的统计未运行。有效支路将栅格和数值 25 保存，整轮 failed。这是模拟测试数据，用来验证故障隔离。</p>
+<aside>2026-12-18 保存的 45 份 CBGB run.json 中，18 次 complete（16 次资料问答、1 次分析、1 次直接回答），18 次 failed，7 次 needs_input，2 次提交被拒。全部记录均无结果表。该批题目强调脚本和数值交付，与日常交互任务范围不同。它能证明具体漏交付路径，不能据此推算线上失败率。未用当前工作树重新执行这批题。</aside></section>
+<section id="review"><h2>审查结论与行动顺序</h2>
+<h3>1　让每项交付都有可核对的来源</h3>
+<p><strong>实录证实存在漏交付，错表风险有代码依据。</strong> _missing_plan_deliverables 重点保护图表、组合地图和排名抽样。AnalysisPlan.chart 只有类型。执行器按 as_completed 收表，还会合并兼容表。月序列检查允许任意表满足条件，AgentPane 默认取最后一张表。多表任务可能因完成顺序改变而画错表。单表任务和兼容表合并可能掩盖问题，目前没有据此断言已发生线上错图。</p>
+<p>先用独立标注的数值、地图、表、图表和导出请求做离线核对，区分不支持、待补充和漏交付。再为图表显式指定源步骤，让执行器在表合并后保留步骤到实际表的映射。一节点多表时还需标识具体输出。保留历史 Run 的展示回退。<b>回归</b> 固定目标月表，交换无关表完成顺序，加入合并表和单图漏数值变体。核对图表与 CSV 同源，记录漏交付率和误拦率。</p>
+<small>agents/workbench.py:441、models/analysis_plan.py:332、services/analysis_engine.py:580、1117、1221、frontend/lab2/src/AgentPane.tsx:102。</small>
+<h3>2　让登记分支返回的通用计划经过相同检查</h3>
+<p><strong>离线复现，置信度高。</strong> 替换 choose_tool 与 execute_plan，给两条路径同一份含虚构 viewport_quote 的 raster → show_raster 计划。普通路径调用 _authorize_plan 两次，经模拟范围修正去掉引文。登记路径调用零次，原引文到达执行器。若有视野且没有其他区域，执行器可用该值决定范围。这里只验证了执行前参数，未证实跨工作区访问或实际错误计算。</p>
+<p>登记任务可能需要专门的年度产品许可，因此保留显式特例。共用范围、时间、波段和交付检查，单独声明登记产品例外。<b>回归</b> 将相同有效计划、虚构视野、未经引用的坐标以及合法登记 EVI 分别送入两条路径。比较执行前标准化结果、拒绝原因和有效任务通过率。</p>
+<small>agents/workbench.py:545–548、742–769、905–953，services/analysis_engine.py:945–952。工作区鉴权仍由 api/workspace_access.py 负责。</small>
+<h3>3　先量化恢复成本，再决定是否引入任务队列</h3>
+<p><strong>架构风险，发生率未知。</strong> 任务由 FastAPI BackgroundTasks 运行，SQLite 持久化当前快照。进程退出时可能留下 queued 或 running。短请求和低重启率会降低实际影响。先统计超龄 Run 和重复提交，隔离环境中在保存一个成功分支后停止工作进程，重启后核对状态、可读产物与重复写入。若确有积压，先增加中断识别和显式重试，保留旧 Run。只有故障频率和重算成本超过服务目标时再评估持久队列与幂等执行。</p>
+<small>api/routes_workbench.py:25–31、agents/workbench.py:249、874、services/workbench_store.py:46。</small>
+<h3>保留与暂缓</h3>
+<p>保留类型图、有限修正、工作区隔离、独立分支保存和独立质量状态。暂缓把 feature_rows 直接接入训练，须先验证样本 ID、训练与留出分组、掩膜和重复像元规则。直接按手绘区分层抽样目前受 select_zone 前置类型限制，先统计真实需求，再决定是否引入另一种区域输入。现有证据不足以支持整体重写。</p>
+<div class="scroll"><table><thead><tr><th>选择</th><th>覆盖与正确性</th><th>运行与迁移成本</th><th>观测与回退</th></tr></thead><tbody>
+<tr><td>保持现状</td><td>保留现有覆盖，漏交付和入口差异继续存在</td><td>无迁移，需人工核对</td><td>可追步骤，难还原目标对应的表</td></tr>
+<tr><td>局部修正，优先</td><td>覆盖混合交付与登记入口，保留专用限制</td><td>增加映射与校验，先离线比对</td><td>记录目标与实际产物，按入口回退</td></tr>
+<tr><td>更换编排与队列，暂缓</td><td>主要覆盖中断恢复，交付核对仍需独立实现</td><td>新增工作进程、持久化和幂等迁移</td><td>先做隔离故障实验，若重复产物或延时恶化则停止扩展</td></tr>
+</tbody></table></div></section>
+<section id="evidence"><h2>证据与复核范围</h2>
+<p>以 2026-12-19 本地工作树为准，含尚未提交的 feature_rows 服务、模型、执行器、工具和界面改动。算子输入输出直接读取代码字典生成。图中只画新版 Workbench 可达路径。仅生成审查文件，没有改动系统实现、配置或设计决策。</p>
+<details open><summary>源码定位（相对仓库根目录）</summary>
+<p>主入口与资产面板　<code>backend/app/main.py</code>、<code>backend/app/api/{workspace_access,routes_workbench,routes_workspace_assets}.py</code></p>
+<p>规划、修正与上下文　<code>backend/app/agents/{workbench,tool_dispatch}.py</code>　重点看 _conversation、_dispatch、_authorize_plan、_research、_event、execute_run。</p>
+<p>契约与状态　<code>backend/app/models/{workbench,analysis_plan,event_search}.py</code>、<code>backend/app/services/{workbench_store,workspace_assets,region_resolution}.py</code></p>
+<p>执行与验证　<code>backend/app/services/{analysis_engine,analysis_quality,event_search,feature_rows,gee_knowledge,raster_display,zonal_sampling}.py</code>、<code>frontend/lab2/src/AgentPane.tsx</code></p>
+<p>运行与变更　<code>data/cbgb/baseline-20261218-v1/01…45/run.json</code>、本地工作区只读快照、<code>docs/agent-eval-driven-memo.md</code>、<code>docs/workbench-evaluation.md</code>。近期提交 f625cdc、8c8cbba、9b5b3de、ead7a80 分别涉及组合交付、补齐波段、月份绑定和分区抽样。多个修正集中在计划与执行之间。</p></details>
+<details><summary>测试范围与限制</summary><p>初次运行时本机启用登录，未登录的本地接口测试出现 401 等失败。按测试预期仅对测试进程设置 WORKBENCH_AUTH_MODE=local 后，以下九个模块共 81 项通过。没有调用线上模型或 Earth Engine 重跑评测，也未验证生产部署。</p><code>WORKBENCH_AUTH_MODE=local .venv/bin/python -B -m unittest backend.tests.test_{analysis_plan,feature_rows,analysis_quality,event_planning,workbench,workbench_intent,raster_display,workspace_assets,workbench_auth}</code></details></section><footer><a href="#map">↑ 返回架构图</a></footer></main>
+<script>
+let zoom=100;
+function scale(delta){zoom=delta?Math.min(400,Math.max(75,zoom+delta)):100;document.querySelector('#frame svg').style.width=zoom+'%';document.getElementById('zoom').textContent=zoom+'%'}
+document.getElementById('filter').oninput=function(){let n=0;for(const r of document.querySelectorAll('#ops tbody tr')){r.hidden=!r.textContent.toLowerCase().includes(this.value.toLowerCase().trim());if(!r.hidden)n++}document.getElementById('count').textContent=n+' / 23'}
+</script></html>
