@@ -82,7 +82,9 @@ def check_reuse_index(client, followup="reuse_index"):
     period = "/".join(OPTICAL_WINDOW)
     for band in ("B4", "B8"):
         same_number(observed_means(first)[(period, band)], mean[band], tolerance=1e-5)
-    expected = image.expression("(n - r) / (n + r)", {"n": image.select("B8"), "r": image.select("B4")}).rename("NDVI")
+    nir, red = image.select("B8"), image.select("B4")
+    total = nir.add(red)
+    expected = nir.subtract(red).divide(total).updateMask(nir.gte(0).And(red.gte(0)).And(total.gt(0))).rename("NDVI")
     value = reduction(expected, ee.Reducer.mean(), OPTICAL_BOUNDS, 20, projection)["NDVI"]
     same_number(observed_means(second)[(period, "NDVI")], value, tolerance=1e-5)
     return value

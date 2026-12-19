@@ -1,15 +1,49 @@
 """Normalize saved and imported label point sets for classification."""
 
 from collections import defaultdict
+from math import ceil
 from random import Random
 
 import ee
+from pydantic import BaseModel
 
 from backend.app.core.errors import WorkflowError
 from backend.app.models.analysis_plan import ImportPointsStep
 from backend.app.models.workbench import PointsArtifact
 
 MAX_IMPORTED_POINTS = 5000
+
+
+class SampleCounts(BaseModel):
+    code: int
+    training: int
+    validation: int
+
+
+def split_samples(features: list[dict], training: int, validation: int, seed: int) -> tuple[list[SampleCounts], dict]:
+    by_code: dict[int, set[tuple[float, float]]] = defaultdict(set)
+    labels = {}
+    for feature in features:
+        code = int(feature["properties"]["code"])
+        coordinates = tuple(feature["geometry"]["coordinates"])
+        if labels.setdefault(coordinates, code) != code:
+            raise WorkflowError("conflicting_sample_labels", "同一采样位置出现不同类别，无法划分互斥样本。")
+        by_code[code].add(coordinates)
+
+    rng = Random(seed)
+    counts, points = [], []
+    for code, coordinates in sorted(by_code.items()):
+        group = sorted(coordinates)
+        rng.shuffle(group)
+        take = group[:training + validation]
+        train_count = ceil(len(take) * training / (training + validation))
+        counts.append(SampleCounts(code=code, training=train_count, validation=len(take) - train_count))
+        for index, point in enumerate(take):
+            points.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": list(point)},
+                           "properties": {"code": code, "split": "training" if index < train_count else "validation"}})
+    if not counts:
+        raise WorkflowError("no_samples", "选中的区域没有可抽取的分类像元。")
+    return counts, {"type": "FeatureCollection", "features": points}
 
 
 def import_labels(run_id: str, args: ImportPointsStep, geometry=None) -> PointsArtifact:

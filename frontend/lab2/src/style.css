@@ -160,6 +160,11 @@ details summary { cursor: pointer; font-size: 12px; font-weight: 600; }
 .history-list button[aria-current=true] { background: var(--focus-tint); border-color: var(--control-hover); }
 .history-list button span { min-width: 0; overflow-wrap: anywhere; }
 .history-list time { display: block; color: var(--muted-text); font-size: 11px; font-weight: 450; }
+.history-row { display: flex; align-items: center; gap: 4px; }
+.history-open { flex: 1; min-width: 0; }
+.history-confirm { padding: 4px 8px 8px; overflow-wrap: anywhere; }
+.history-confirm .actions { justify-content: flex-end; }
+.older-turns { display: flex; margin: 0 auto 12px; }
 .live-thread[hidden] { display: none; }
 .run-tag { white-space: nowrap; font-size: 10px; padding: 1px 5px; border-radius: 4px; color: var(--muted-text); background: var(--neutral); }
 .thread { flex: 1; min-height: 0; overflow: auto; padding: 12px; scrollbar-width: thin; }

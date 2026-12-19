@@ -114,10 +114,18 @@ def choose_tool(actions, tools, system: str, message: str, context: dict, *,
             action, request = combine_calls(requests)
             return action, request, usage.get("total_tokens")
         raise ValueError("Expected one executable plan")
+    except json.JSONDecodeError as exc:
+        error = WorkflowError("json_invalid", "工具参数 JSON 格式不完整（缺少括号或逗号），请返回一个完整合法的 JSON 对象。", 502)
+        error.total_tokens = usage.get("total_tokens")
+        raise error from exc
     except ValidationError as exc:
+        errors = exc.errors(include_input=False, include_url=False)
+        if any(item.get("type") == "json_invalid" for item in errors):
+            error = WorkflowError("json_invalid", "工具参数 JSON 格式不完整（缺少括号或逗号），请返回一个完整合法的 JSON 对象。", 502)
+            error.total_tokens = usage.get("total_tokens")
+            raise error from exc
         if name in {"execute_analysis_plan", "show_map", "research_and_show_map", "find_event_and_show", "answer_from_sources", "prepare_event_search", "repair_regions"}:
-            issues = [f"{'.'.join(map(str, item['loc']))}: {item['msg']}"
-                      for item in exc.errors(include_input=False, include_url=False)[:4]]
+            issues = [f"{'.'.join(map(str, item['loc']))}: {item['msg']}" for item in errors[:4]]
             error = WorkflowError("plan_invalid", "；".join(issues), 502)
             error.total_tokens = usage.get("total_tokens")
             raise error from exc

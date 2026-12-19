@@ -34,6 +34,17 @@ export interface RunSummary {
   outputs?: RunOutput[];
 }
 
+export interface ConversationSummary {
+  id: string;
+  latest: RunSummary;
+  first_message: string;
+}
+
+export interface ConversationPage {
+  items: ConversationSummary[];
+  before: string | null;
+}
+
 export interface Table {
   id: string;
   title: string;
@@ -82,10 +93,10 @@ export function scopedUrl(id: string | undefined, path: string): string {
     ? path.replace('/api/workbench/', `/api/workbench/w/${id}/`) : path;
 }
 
-export async function api<T>(path: string, body?: unknown, signal?: AbortSignal, method = 'POST'): Promise<T> {
+export async function api<T>(path: string, body?: unknown, signal?: AbortSignal, method = body === undefined ? 'GET' : 'POST'): Promise<T> {
   const response = await fetch(path, {
-    signal,
-    ...(body === undefined ? {} : {method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}),
+    method, signal,
+    ...(body === undefined ? {} : {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}),
   });
   if (!response.ok) {
     const {detail} = await response.json().catch(() => ({}));

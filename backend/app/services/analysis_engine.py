@@ -5,8 +5,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
+import logging
 from math import isfinite
-from time import sleep
+from time import perf_counter, sleep
 from typing import TYPE_CHECKING
 
 import ee
@@ -15,23 +16,25 @@ from google.auth.exceptions import RefreshError
 from backend.app.core.errors import WorkflowError
 from backend.app.models.analysis_plan import (
     AnalysisPlan, AnalysisStep, AnnualEviStep, AssetRasterStep, AssetTableStep, AssessStep, ClassifyStep, FeaturesStep, ReadPointStep,
-    GroupStatsStep, ImportPointsStep, PointsStep,
+    CompareLabelsStep, ExtractRasterValuesStep, GroupStatsStep, ImportPointsStep, PointsStep, ReadFeatureRowsStep,
     MapPlan, RasterArtifact, RasterPartRecord, RasterStep, Region, ReuseRasterStep, SampleRasterPointsStep, ShowRasterStep, StatsStep, TrainStep,
-    TransformStep, dependencies,
+    SelectZoneStep, StratifiedSampleStep, TransformStep, ZonalClassStatsStep, dependencies,
 )
 from backend.app.models.lab2 import AnnualEviProduct, AnnualEviSpec
 from backend.app.models.workbench import ClassificationQuality, ClassSupport, PointsArtifact, TaskLayer, WorkbenchRun
-from backend.app.services import lab2, region_resolution, workspace_assets as assets
+from backend.app.services import feature_rows, lab2, region_resolution, workspace_assets as assets, zonal_sampling
 from backend.app.services.analysis_quality import assess_quality
 from backend.app.services.annual_evi import DISTRICT_ASSET, LAND_USE_ASSET, RECIPE, _annual_image
 from backend.app.services.earth_engine import current_project, initialize_gee, submit_with_earth_context
 from backend.app.services.grouped_raster import grouped_mean_counts, rows_from_groups
-from backend.app.services.label_points import import_labels
+from backend.app.services.label_points import SampleCounts, import_labels
 from backend.app.services.read_cache import ReadCache
 from backend.app.services.workbench_store import WorkbenchStore
 
 if TYPE_CHECKING:
     from backend.app.agents.workbench import RunContext
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,9 @@ DATASETS = (
     Dataset("LANDSAT/LC08/C02/T1_L2", ("landsat 8", "landsat 8 c2 l2", "landsat 8 l2"),
             tuple(f"SR_B{i}" for i in range(1, 8)),
             {"blue": "SR_B2", "green": "SR_B3", "red": "SR_B4", "nir": "SR_B5", "swir1": "SR_B6", "swir2": "SR_B7"}),
+    Dataset("LANDSAT/LC09/C02/T1_L2", ("landsat 9", "landsat 9 c2 l2", "landsat 9 l2"),
+            tuple(f"SR_B{i}" for i in range(1, 8)),
+            {"blue": "SR_B2", "green": "SR_B3", "red": "SR_B4", "nir": "SR_B5", "swir1": "SR_B6", "swir2": "SR_B7"}),
     Dataset("ESA/WorldCover/v200", ("worldcover", "esa worldcover 2021"), ("Map",), kind="tile_mosaic"),
 )
 WORKSPACE_DATASET = Dataset(LAND_USE_ASSET, ("hong kong 2021 land use", "hk land use", "land_use"), ("land_use",), kind="image")
@@ -64,6 +70,10 @@ TITLES = {
     "train_rf": "训练随机森林", "classify": "生成分类图层", "assess": "用留出样本评估",
     "asset_raster": "读取已引用的影像", "asset_table": "读取已保存的统计表", "read_point": "查询指定位置的图层值",
     "sample_raster_points": "按点采样栅格像元",
+    "read_feature_rows": "读取引用样本和字段", "extract_raster_values": "按样本位置提取栅格值",
+    "compare_labels": "比较两列类别并计算精度",
+    "zonal_class_stats": "逐要素统计面积和地类数", "select_zone": "排序并选定研究区",
+    "stratified_sample": "分层抽样并划分训练集与留出集",
     "show_raster": "生成地图图层",
     "annual_evi": "生成或复用年度 EVI", "group_stats": "按分类栅格计算分组统计", "import_points": "导入地类标签点",
 }
@@ -98,6 +108,7 @@ class Raster:
 class SamplePoints:
     source: WorkbenchRun
     artifact: PointsArtifact
+    counts: tuple[SampleCounts, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -159,9 +170,67 @@ def _bands(names: list[str], available: tuple[str, ...], dataset: Dataset) -> tu
     return tuple(resolved)
 
 
+_INDEX_INPUTS = {"NDVI": ("nir", "red"), "NDWI": ("green", "nir"), "EVI": ("nir", "red", "blue"),
+                 "slope": ("elevation",)}
+
+
+def complete_raster_inputs(plan: AnalysisPlan) -> AnalysisPlan:
+    """Include source bands required by explicit derived-index and display steps."""
+    steps = {step.id: step for step in plan.steps}
+    for step in plan.steps:
+        if not isinstance(step, (TransformStep, ShowRasterStep)):
+            continue
+        source = steps[step.raster]
+        derived_bands = set()
+        while isinstance(source, TransformStep):
+            derived_bands.add(source.index.casefold())
+            source = steps[source.raster]
+        if not isinstance(source, RasterStep) or not (dataset := DATASET_LOOKUP.get(source.dataset.casefold())):
+            continue
+        if isinstance(step, TransformStep):
+            required = (step.index,) if step.index in dataset.bands else _INDEX_INPUTS[step.index]
+        else:
+            required = [band for band in step.bands if band.casefold() not in derived_bands]
+        try:
+            original = _bands(source.bands, dataset.bands, dataset)
+            bands = _bands([*source.bands, *required], dataset.bands, dataset)
+        except WorkflowError:
+            continue  # Preserve the existing error for unsupported selections or sensors.
+        if original != bands and len(bands) <= 10:
+            steps[source.id] = source.model_copy(update={"bands": list(bands)})
+    return plan.model_copy(update={"steps": list(steps.values())})
+
+
+def bind_monthly_lookback(plan: AnalysisPlan, months: int) -> AnalysisPlan:
+    steps = {step.id: step for step in plan.steps}
+
+    def source_of(step):
+        source = steps[step.raster]
+        while isinstance(source, TransformStep):
+            source = steps[source.raster]
+        return source.id
+
+    sources = {source_of(step) for step in plan.steps if isinstance(step, StatsStep)}
+    if len(sources) != 1:
+        return plan
+    source = steps[next(iter(sources))]
+    if not isinstance(source, RasterStep):
+        return plan
+    if any(isinstance(step, ShowRasterStep) and source_of(step) == source.id for step in plan.steps):
+        raise WorkflowError("plan_invalid", "Use separate raster sources for a single map image and a monthly chart.")
+    steps[source.id] = source.model_copy(update={"start": None, "end": None, "date_policy": None,
+                                                "lookback_months": months, "period": "monthly"})
+    return plan.model_copy(update={"steps": list(steps.values())})
+
+
 def _geometry(region: Region, store=None) -> ee.Geometry:
     if region.asset:
-        return assets.asset_geometry(assets.asset_get(store, region.asset), region.feature)
+        asset = assets.asset_get(store, region.asset)
+        if region.cloud_feature:
+            if asset.ref != "gee" or asset.kind != "vector":
+                raise WorkflowError("asset_region_required", "请选择已引用的 Earth Engine 矢量资产。")
+            return ee.FeatureCollection(asset.gee_id).filter(ee.Filter.eq("system:index", region.cloud_feature)).geometry(1)
+        return assets.asset_geometry(asset, region.feature)
     if region.bbox:
         return ee.Geometry.Rectangle(list(region.bbox), geodesic=False)
     district = region.district
@@ -184,11 +253,62 @@ def _union(regions: tuple[Region, ...], store=None) -> ee.Geometry | None:
     return None
 
 
-def _periods(args: RasterStep) -> list[tuple[str, date, date]]:
+def _month_start(month: int) -> date:
+    year, offset = divmod(month, 12)
+    return date(year, offset + 1, 1)
+
+
+def _month_number(day: date) -> int:
+    return day.year * 12 + day.month - 1
+
+
+def _periods(args: RasterStep, today: date | None = None) -> list[tuple[str, date, date]]:
+    start, end = args.start, args.end
+    if args.lookback_months:
+        current = _month_number(today or datetime.now(timezone.utc).date())
+        start, end = _month_start(current - args.lookback_months), _month_start(current)
     if args.period == "single":
-        return [(f"{args.start} / {args.end}", args.start, args.end)]
-    return [(str(year), max(args.start, date(year, 1, 1)), min(args.end, date(year + 1, 1, 1)))
-            for year in range(args.start.year, args.end.year + 1) if date(year, 1, 1) < args.end]
+        return [(f"{start} / {end}", start, end)]
+    if args.period == "monthly":
+        return [(f"{_month_start(month):%Y-%m}", max(start, _month_start(month)), min(end, _month_start(month + 1)))
+                for month in range(_month_number(start), _month_number(end - timedelta(days=1)) + 1)]
+    return [(str(year), max(start, date(year, 1, 1)), min(end, date(year + 1, 1, 1)))
+            for year in range(start.year, end.year + 1) if date(year, 1, 1) < end]
+
+
+def validate_plan_datasets(plan: AnalysisPlan, message: str = "") -> None:
+    """Reject hallucinated GEE collection IDs before execution while preserving explicit user selectors."""
+    supported = ", ".join(item.id for item in DATASETS)
+    lowered_message = message.casefold()
+    for step in plan.steps:
+        if (isinstance(step, RasterStep) and "/" in step.dataset
+                and step.dataset.casefold() not in DATASET_LOOKUP
+                and step.dataset.casefold() not in lowered_message):
+            raise WorkflowError(
+                "plan_invalid",
+                f"{step.id}: 不支持的数据集 {step.dataset}。请从受支持的公开数据集中选择：{supported}。",
+            )
+
+
+def validate_map_periods(plan: AnalysisPlan, raster_run: WorkbenchRun | None = None) -> None:
+    """Reject statically identifiable multi-period map inputs before execution."""
+    steps = {step.id: step for step in plan.steps}
+    saved_periods = {item.id: len(item.periods) for item in raster_run.rasters} if raster_run else {}
+    for step in plan.steps:
+        if not isinstance(step, ShowRasterStep):
+            continue
+        source = steps[step.raster]
+        while isinstance(source, TransformStep):
+            source = steps[source.raster]
+        if isinstance(source, RasterStep) and source.period != "single" and (source.start or source.lookback_months):
+            count = len(_periods(source))
+        elif isinstance(source, ReuseRasterStep):
+            count = saved_periods.get(source.artifact, 1)
+        else:
+            count = 1
+        if count > 1:
+            raise WorkflowError("plan_invalid", f"{step.id}: show_raster accepts a single period, but {source.id} has {count}. "
+                                "Keep the time series for statistics. Omit the map if not requested; use a separate single-period raster if requested.")
 
 
 def _prepared(image: ee.Image, dataset: Dataset, bands: tuple[str, ...]) -> ee.Image:
@@ -196,7 +316,7 @@ def _prepared(image: ee.Image, dataset: Dataset, bands: tuple[str, ...]) -> ee.I
     if dataset.id == "COPERNICUS/S2_SR_HARMONIZED":
         valid = image.select("SCL").remap([0, 1, 3, 8, 9, 10, 11], [0] * 7, 1)
         return raw.multiply(0.0001).updateMask(valid)
-    if dataset.id == "LANDSAT/LC08/C02/T1_L2":
+    if dataset.id in {"LANDSAT/LC08/C02/T1_L2", "LANDSAT/LC09/C02/T1_L2"}:
         clear = image.select("QA_PIXEL").bitwiseAnd(63).eq(0).And(image.select("QA_RADSAT").eq(0))
         return raw.multiply(0.0000275).add(-0.2).updateMask(clear)
     return raw.multiply(0.0001)  # MOD13Q1 NDVI and EVI
@@ -233,7 +353,7 @@ def _raster(args: RasterStep, regions: tuple[Region, ...], store=None) -> Raster
         if not tiles.size().getInfo():
             raise WorkflowError("no_scenes", f"{dataset.id} 未覆盖指定区域。")
         return Raster(dataset.id, bands, regions, (("静态", tiles.mosaic()),), ee.Image(tiles.first()).select([0]).projection())
-    if not args.start and not args.date_policy:
+    if not (args.start or args.date_policy or args.lookback_months):
         raise WorkflowError("dates_required", f"请为 {dataset.id} 指定开始和结束日期。")
     if not regions:
         raise WorkflowError("region_required", "请提供分析区域，或指定带区域的样本任务。")
@@ -242,6 +362,7 @@ def _raster(args: RasterStep, regions: tuple[Region, ...], store=None) -> Raster
     collection = catalog_collection.filterBounds(roi)
     preparation = {"COPERNICUS/S2_SR_HARMONIZED": "SCL 云、阴影等类别掩膜，反射率缩放 ×0.0001",
                    "LANDSAT/LC08/C02/T1_L2": "QA_PIXEL / QA_RADSAT 掩膜，反射率 ×0.0000275 −0.2",
+                   "LANDSAT/LC09/C02/T1_L2": "QA_PIXEL / QA_RADSAT 掩膜，反射率 ×0.0000275 −0.2",
                    "MODIS/061/MOD13Q1": "指数缩放 ×0.0001"}[dataset.id]
 
     def grid(window):
@@ -257,21 +378,26 @@ def _raster(args: RasterStep, regions: tuple[Region, ...], store=None) -> Raster
     windows = [(label, collection.filterDate(start.isoformat(), end.isoformat())) for label, start, end in periods]
     counts = ee.Dictionary({label: window.size() for label, window in windows}).getInfo()
     missing = [label for label, count in counts.items() if not count]
-    if missing:
+    if missing and (args.period != "monthly" or len(missing) == len(windows)):
         raise WorkflowError("no_scenes", f"{dataset.id} 在这些指定时段与区域没有可用影像：{', '.join(missing)}。")
     # Fixed-grid collections use the catalog grid origin across different dates
     # and subsets. Regional sensors can require a scene in the local UTM zone.
-    projection = grid(windows[0][1])
+    projection = grid(next(window for label, window in windows if counts[label]))
     parts = []
     for label, window in windows:
+        if not counts[label]:
+            empty = ee.Image.constant([0] * len(bands)).rename(list(bands)).updateMask(ee.Image.constant(0))
+            parts.append((label, empty))
+            continue
         inputs = window.map(lambda image: _prepared(image, dataset, bands))
         reduced = inputs.mean() if args.reducer == "mean" else inputs.median()
         parts.append((label, reduced))
     # Keep the reduction grid separate. Setting it on a collection composite can
     # introduce an intermediate resampling when the caller selects a new scale.
     return Raster(dataset.id, bands, regions, tuple(parts), projection,
-                  processing=(f"{args.start} 至 {args.end}（结束日不含）", f"时间聚合 {args.reducer}",
+                  processing=(f"{periods[0][1]} 至 {periods[-1][2]}（结束日不含）", f"时间聚合 {args.reducer}",
                               preparation,
+                              *(("无可用影像的月份保留为空值",) if missing else ()),
                               "数据集参考网格" if dataset.grid == "dataset" else "区域首景参考网格"))
 
 
@@ -345,20 +471,25 @@ def _transform(args: TransformStep, raster: Raster) -> Raster:
     if args.index in raster.bands:
         return raster
     dataset = _raster_profile(raster)
+    method = f"派生 {args.index}"
     if args.index == "slope":
-        _bands(["elevation"], raster.bands, dataset)
+        _bands(list(_INDEX_INPUTS[args.index]), raster.bands, dataset)
         parts = [(label, image.addBands(ee.Terrain.slope(image.select("elevation")))) for label, image in raster.parts]
     else:
-        required = {"NDVI": ["nir", "red"], "NDWI": ["green", "nir"], "EVI": ["nir", "red", "blue"]}[args.index]
-        bands = _bands(required, raster.bands, dataset)
-        expression = "2.5 * (a - b) / (a + 6 * b - 7.5 * c + 1)" if args.index == "EVI" else "(a - b) / (a + b)"
+        bands = _bands(list(_INDEX_INPUTS[args.index]), raster.bands, dataset)
+        if args.index != "EVI":
+            method += "（掩膜负反射率及零分母）"
         parts = []
         for label, image in raster.parts:
-            values = {key: image.select(band) for key, band in zip(("a", "b", "c"), bands)}
-            derived = image.expression(expression, values).rename(args.index)
-            parts.append((label, image.addBands(derived)))
+            if args.index == "EVI":
+                values = {key: image.select(band) for key, band in zip(("a", "b", "c"), bands)}
+                derived = image.expression("2.5 * (a - b) / (a + 6 * b - 7.5 * c + 1)", values)
+            else:
+                total = image.select(bands[0]).add(image.select(bands[1]))
+                derived = image.normalizedDifference(list(bands)).updateMask(total.gt(0))
+            parts.append((label, image.addBands(derived.rename(args.index))))
     return replace(raster, bands=(*raster.bands, args.index), parts=tuple(parts),
-                   processing=(*raster.processing, f"派生 {args.index}"))
+                   processing=(*raster.processing, method))
 
 
 def _statistics(args: StatsStep, raster: Raster, regions: tuple[Region, ...], store=None) -> TableData:
@@ -380,17 +511,34 @@ def _statistics(args: StatsStep, raster: Raster, regions: tuple[Region, ...], st
                     maxPixels=25_000_000, tileScale=4,
                 ).get("value") for metric, reducer in reducers.items()}
                 features.append(ee.Feature(None, values).set({"region": region.name, "period": _table_period(period), "band": band}))
-    result = ee.Dictionary({"rows": ee.FeatureCollection(features).toList(len(features)),
-                            "crs": raster.projection.crs()}).getInfo()
-    values = [feature["properties"] for feature in result["rows"]]
+    # Avoid submitting an unbounded collection of concurrent reductions in a
+    # single interactive request. Each batch preserves the same pixel reducers.
+    batch_size = max(1, 12 // len(metrics))
+    values = []
+    crs = None
+    for offset in range(0, len(features), batch_size):
+        batch = features[offset:offset + batch_size]
+        request = ee.Dictionary({"rows": ee.FeatureCollection(batch).toList(len(batch)),
+                                 "crs": raster.projection.crs()})
+        started = perf_counter()
+        try:
+            result = _retry_transient(request.getInfo)
+        except Exception:
+            log.warning("Regional reduction batch failed: rows=%d-%d/%d metrics=%d elapsed=%.2fs",
+                        offset + 1, offset + len(batch), len(features), len(metrics), perf_counter() - started)
+            raise
+        values.extend(feature["properties"] for feature in result["rows"])
+        crs = result["crs"]
     rows = [[value["region"], value["period"], value["band"], *[value.get(metric) for metric in metrics]] for value in values]
     if all(all(cell is None for cell in row[3:]) for row in rows):
         raise WorkflowError("no_valid_pixels", "指定区域没有可用像元。")
     technique = tuple(item for item in raster.processing if not item.endswith("（结束日不含）"))
-    return TableData("区域统计", ["区域", "时段", "波段", *metrics], rows,
+    monthly = all(len(period) == 7 and period[4] == "-" for period, _ in raster.parts)
+    title = f"{'、'.join(bands)} 月度区域统计" if monthly else "区域统计"
+    return TableData(title, ["区域", "时段", "波段", *metrics], rows,
                      [raster.dataset, *raster.processing, f"统计尺度 {args.scale} m"],
                      merge_key=(raster.dataset, technique, bands, tuple(metrics), args.scale),
-                     audit={"crs": result["crs"], "bands": bands, "metrics": metrics})
+                     audit={"crs": crs, "bands": bands, "metrics": metrics})
 
 
 def _point_samples(step: SampleRasterPointsStep, raster: Raster, points) -> tuple[TableData, dict]:
@@ -424,6 +572,27 @@ def _table_period(period: str) -> str:
         if start == date(start.year, 1, 1) and end == date(start.year + 1, 1, 1):
             return str(start.year)
     return period
+
+
+def _compare_labels(step: CompareLabelsStep, rows: feature_rows.FeatureRows) -> list[TableData]:
+    result = feature_rows.compare_labels(rows, step.reference_field, step.prediction_field)
+    labels, matrix, accuracy, kappa, by_class = feature_rows.confusion(result)
+    sources = [*rows.sources, f"参考字段 {step.reference_field}，预测字段 {step.prediction_field}"]
+    metrics = [
+        ["输入记录数", result["provided"]], ["范围内记录数", result["in_scope"]],
+        ["排除范围外", result["provided"] - result["in_scope"]],
+        ["缺预测值", result["in_scope"] - result["with_prediction"]],
+        ["有预测值但缺参考值或有效像元", result["with_prediction"] - result["paired"]],
+        ["两列有值但类别无效", result["paired"] - result["valid"]],
+        ["有效配对数", result["valid"]], ["总体精度", accuracy], ["Kappa", kappa],
+    ]
+    return [
+        TableData("精度验证汇总", ["指标", "数值"], metrics, sources,
+                  audit={"valid_pairs": result["valid"], "in_scope": result["in_scope"], "input_rows": result["provided"]}),
+        TableData("混淆矩阵", ["参考 ↓ / 预测 →", *map(str, labels)],
+                  [[label, *line] for label, line in zip(labels, matrix)], sources),
+        TableData("各地类精度", ["类别", "生产者精度", "用户精度", "参考样本数", "预测样本数"], by_class, sources),
+    ]
 
 
 def _store_table(ctx: RunContext, table: TableData, merged: dict[tuple, int]) -> None:
@@ -672,6 +841,7 @@ def _retry_transient(operation):
                 raise WorkflowError("gee_access_denied", "Earth Engine 拒绝访问。请检查当前项目和资产的读权限。", status) from exc
             if status not in {429, 500, 502, 503, 504}:
                 raise
+            log.warning("Transient Earth Engine response HTTP %s (attempt %d of 2)", status, attempt + 1)
             if attempt:
                 raise WorkflowError("gee_temporarily_unavailable", "Earth Engine 暂时无法完成该步骤，重试后仍未恢复。", 503) from exc
             sleep(0.4)
@@ -723,8 +893,12 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
         return [Region(name=item.name, asset=asset.id, feature=item.id) for item in features]
 
     has_raster_point_sampling = any(isinstance(step, SampleRasterPointsStep) for step in plan.steps)
+    reads_feature_rows = any(isinstance(step, ReadFeatureRowsStep) for step in plan.steps)
     has_area_output = any(isinstance(step, (StatsStep, GroupStatsStep, ClassifyStep)) for step in plan.steps)
-    if not regions and (not has_raster_point_sampling or has_area_output):
+    zone_assets = dict.fromkeys(step.zones for step in plan.steps if isinstance(step, ZonalClassStatsStep))
+    if not regions and zone_assets:
+        regions = tuple(Region(name=reference(asset_id).title[:80], asset=asset_id) for asset_id in zone_assets)
+    elif not regions and not reads_feature_rows and (not has_raster_point_sampling or has_area_output):
         regions = tuple(Region(name=item.title[:80], asset=item.id) for item in attached.values()
                         if (not item.drawing and item.kind in {"region", "vector"}) or
                         (assets.drawing_features(item, "polygon", "rectangle") and
@@ -739,8 +913,9 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
         used_names.add(name)
         expanded.append(region.model_copy(update={"name": name}))
     regions = tuple(expanded)
-    if len(regions) > 20:
-        raise WorkflowError("region_required", "一次最多统计 20 个研究区，请选择一个较小的范围。")
+    max_regions = zonal_sampling.MAX_ZONES if zone_assets and not has_area_output else 20
+    if len(regions) > max_regions:
+        raise WorkflowError("region_required", f"一次最多统计 {max_regions} 个研究区，请选择一个较小的范围。")
 
     def point_features(step):
         asset = reference(step.points)
@@ -784,11 +959,13 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
             return store.get(item.run_id)
         return latest_sample if step.source == "latest" else current_sample
 
+    feature_regions = regions if plan.regions else ()
     if not regions and plan.viewport_quote and ctx.run.viewport and any(
-        isinstance(step, (RasterStep, AssetRasterStep)) for step in plan.steps
+        isinstance(step, (RasterStep, AssetRasterStep, ReadFeatureRowsStep)) for step in plan.steps
     ):
         try:
             regions = (Region(name="当前地图范围", bbox=ctx.run.viewport),)
+            feature_regions = regions
         except ValueError as exc:
             raise WorkflowError("region_required", "当前地图范围过大。请放大地图或指定具体研究区。") from exc
     if not regions:
@@ -808,6 +985,7 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
         ctx.run.resolved_regions = list(areas)
         record_saved_scope(raster_run, areas, artifact)
     pending = {step.id: step for step in plan.steps}
+    consumed = set().union(*(dependencies(step) for step in plan.steps))
     outputs = {}
     merged_tables = {}
 
@@ -833,6 +1011,28 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
                 "dataset": asset.gee_id or asset.title, "scale_m": result["scale"], "coordinates": shape.coordinates}
         if isinstance(step, SampleRasterPointsStep):
             return _point_samples(step, inputs[step.raster], [(name, coordinates) for name, coordinates, _ in point_inputs[step.id]])
+        if isinstance(step, ReadFeatureRowsStep):
+            asset = reference(step.asset) if step.asset else None
+            samples = store.get_points(asset.run_id) if asset and asset.ref == "run_points" else saved_points if step.source else None
+            if (step.source or asset and asset.ref == "run_points") and not samples:
+                raise WorkflowError("sample_reference_missing", "请引用要使用的已保存点集。")
+            for region in feature_regions:
+                if region.asset:
+                    geometry = assets.asset_get(store, region.asset).geometry
+                    if geometry and geometry.type not in {"polygon", "rectangle"}:
+                        raise WorkflowError("region_required", "请选择多边形或矩形作为样本筛选范围。")
+            rows = feature_rows.read_rows(store, asset, samples, step.split, _union(feature_regions, store))
+            return replace(rows, sources=(*rows.sources, *(f"筛选范围 {region.name}" for region in feature_regions)))
+        if isinstance(step, ExtractRasterValuesStep):
+            raster = inputs[step.raster]
+            if len(raster.bands) != 1 and any(item.band is None for item in step.values):
+                raise WorkflowError("raster_band_required", "请指定要提取的栅格波段。")
+            bands = [_bands([item.band or raster.bands[0]], raster.bands, _raster_profile(raster))[0]
+                     for item in step.values]
+            return feature_rows.extract_values(inputs[step.rows], raster.single(), raster.projection,
+                                              list(zip(bands, (item.field for item in step.values))), step.scale, raster.dataset)
+        if isinstance(step, CompareLabelsStep):
+            return _compare_labels(step, inputs[step.rows])
         if isinstance(step, AnnualEviStep):
             return _annual_evi(step, ctx.run.product_id, ctx.analysis, regions)
         if isinstance(step, RasterStep):
@@ -851,6 +1051,20 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
             return [_statistics(step, inputs[step.raster], regions or inputs[step.raster].regions, store)]
         if isinstance(step, GroupStatsStep):
             return _group_statistics(step, inputs[step.raster], inputs[step.categories], regions or inputs[step.raster].regions, store)
+        if isinstance(step, ZonalClassStatsStep):
+            raster = inputs[step.raster]
+            if not step.band and len(raster.bands) != 1:
+                raise WorkflowError("class_band_required", "请选择一个用于分区统计的类别波段。")
+            [band] = _bands([step.band or raster.bands[0]], raster.bands, _raster_profile(raster))
+            return zonal_sampling.statistics(step, reference(step.zones), raster.single().select(band), raster.dataset)
+        if isinstance(step, SelectZoneStep):
+            return zonal_sampling.select(step, inputs[step.from_stats])
+        if isinstance(step, StratifiedSampleStep):
+            selected = inputs[step.zone]
+            counts, data = zonal_sampling.sample(step, selected)
+            artifact = PointsArtifact(id=ctx.run.id, data=data, label_source=selected.statistics.dataset,
+                                      label_field="code", regions=[selected.region])
+            return SamplePoints(ctx.run, artifact, tuple(counts))
         if isinstance(step, ImportPointsStep):
             if reuse_import(step):
                 return SamplePoints(current_sample, saved_points)
@@ -891,6 +1105,20 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
                     progress.inputs.extend(assets.analysis_source(reference(step.points), item)
                                            for _, _, item in point_inputs[step.id])
                     progress.inputs = list({(item.asset_id, item.feature_id): item for item in progress.inputs}.values())
+                if isinstance(step, ZonalClassStatsStep):
+                    progress.inputs.append(assets.analysis_source(reference(step.zones)))
+                if isinstance(step, ReadFeatureRowsStep):
+                    if step.asset:
+                        progress.inputs.append(assets.analysis_source(reference(step.asset)))
+                    elif current_sample:
+                        progress.parameters["source_run_id"] = current_sample.id
+                    for region in feature_regions:
+                        if region.asset:
+                            asset = assets.asset_get(store, region.asset)
+                            feature = next((item for item in assets.drawing_features(asset) if item.id == region.feature), None)
+                            progress.inputs.append(assets.analysis_source(asset, feature))
+                    if feature_regions:
+                        progress.parameters["regions"] = [region.name for region in feature_regions]
                 if isinstance(step, (StatsStep, GroupStatsStep)):
                     raster = previous[step.raster]
                     progress.parameters.update(dataset=raster.dataset, periods=[label for label, _ in raster.parts],
@@ -942,8 +1170,31 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
                             if not explicitly_shown:
                                 ctx.run.layers.append(TaskLayer(kind="raster", title=f"{output.parts[0][0]} 年度 EVI",
                                                                 url=f"/api/workbench/evi/{output.legacy_product_id}/layer"))
+                    elif isinstance(output, zonal_sampling.ZonalStatistics):
+                        progress.parameters.update(scale=output.scale, name_field=output.name_field,
+                                                   region_count=len(output.zones), dataset=output.dataset)
+                        ctx.table("各分区面积与地类数", ["分区", "面积（平方公里）", "地类数"],
+                                  [[zone.name, zone.area_km2, zone.class_count] for zone in output.zones],
+                                  [output.asset.gee_id or output.asset.title, output.dataset, f"统计尺度 {output.scale:g} m"])
+                    elif isinstance(output, zonal_sampling.SelectedZone):
+                        progress.parameters.update(regions=[output.zone.name], area_km2=output.zone.area_km2,
+                                                   class_count=output.zone.class_count, scope_id=output.zone.key)
+                        ctx.table("选中分区", ["分区", "面积（平方公里）", "地类数"],
+                                  [[output.zone.name, output.zone.area_km2, output.zone.class_count]],
+                                  [output.statistics.asset.gee_id or output.statistics.asset.title])
                     elif isinstance(output, SamplePoints):
                         ctx.run.sample_run_id = output.source.id
+                        if isinstance(step, StratifiedSampleStep):
+                            ctx.store.save_points(output.artifact)
+                            ctx.run.resolved_regions = output.artifact.regions
+                            if step.show_points:
+                                ctx.run.layers.append(TaskLayer(kind="points", title="分层样本点", focus=True,
+                                    url=f"/api/workbench/runs/{ctx.run.id}/points"))
+                            ctx.table("分层样本数量", ["地类代码", "训练点", "留出点", "达到配额"],
+                                      [[item.code, item.training, item.validation,
+                                        "是" if (item.training, item.validation) ==
+                                            (step.training_per_class, step.validation_per_class) else "否"] for item in output.counts],
+                                      [output.artifact.label_source, f"seed: {step.seed}"])
                         if isinstance(step, ImportPointsStep):
                             if output.source.id == ctx.run.id:
                                 ctx.store.save_points(output.artifact)
@@ -955,6 +1206,16 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
                                 ctx.table("标签点", ["训练点", "留出点"], [list(counts.values())], [step.asset_id])
                     elif isinstance(output, Fit):
                         ctx.run.quality = output.samples.quality
+                    elif isinstance(output, feature_rows.FeatureRows):
+                        if isinstance(step, ExtractRasterValuesStep):
+                            progress.parameters.update(sources=output.sources, scale_m=output.scale)
+                            if step.show_table or step.id not in consumed:
+                                headers, values, total = _retry_transient(lambda: feature_rows.value_preview(output))
+                                sources = list(output.sources)
+                                if len(values) < total:
+                                    sources.append(f"预览 {len(values)} / {total} 个点，下载文件包含预览行。")
+                                progress.parameters.update(total_points=total, preview_rows=len(values))
+                                _store_table(ctx, TableData("逐点栅格读数", headers, values, sources), merged_tables)
                     elif isinstance(output, Assessment):
                         ctx.run.quality = output.quality
                         for table in output.tables:
@@ -977,6 +1238,37 @@ def execute_plan(ctx: RunContext, plan: AnalysisPlan, current_sample: WorkbenchR
         if failed:
             first_failure = next(step.id for step in plan.steps if step.id in failed)
             raise failed[first_failure]
+    if plan.chart and not ctx.run.tables:
+        raise WorkflowError("chart_data_missing", "没有生成可绘图的数据表。")
+    if plan.chart == "line" and any(isinstance(step, RasterStep) and step.period == "monthly" for step in plan.steps):
+        if not any(_has_monthly_series(table) for table in ctx.run.tables):
+            raise WorkflowError("insufficient_chart_data", "至少需要两个有有效统计值的月份才能绘制时序曲线。已有结果仍可查看。")
     if isinstance(plan, MapPlan):
         return "已生成地图图层。" + "、".join(layer.title for layer in ctx.run.layers) + "。图层详情列出范围、数据和实际时段。"
+    if plan.chart and ctx.run.layers:
+        return "已加载地图图层，并生成统计图。可在对话里展开图表或下载原始统计值。"
+    selected_zones = [value for value in outputs.values() if isinstance(value, zonal_sampling.SelectedZone)]
+    comparisons = [outputs[step.id][0] for step in plan.steps if isinstance(step, CompareLabelsStep)]
+    if len(comparisons) == 1 and not selected_zones:
+        count = comparisons[0].audit["valid_pairs"]
+        return (f"有 {count} 条记录同时具备可比较的参考和预测类别。混淆矩阵和各类精度见表格。" if count else
+                "范围内没有可比较的参考和预测标签。请查看统计表中的缺失值和筛选计数。")
+    if selected_zones:
+        selected = selected_zones[-1]
+        reply = f"共统计 {len(selected.statistics.zones)} 个分区，按指定规则选中「{selected.zone.name}」。"
+        if any(isinstance(step, StratifiedSampleStep) for step in plan.steps):
+            reply += "各地类的训练点、留出点实际数量和配额达成情况见统计表。"
+        return reply
     return "分析已完成。结果包含本次使用的数据和参数，可在工作台查看或下载。"
+
+
+def _has_monthly_series(table) -> bool:
+    if table.headers[:3] != ["区域", "时段", "波段"]:
+        return False
+    observations = {}
+    for region, month, band, *values in table.rows:
+        if isinstance(month, str) and len(month) == 7 and "-" in month:
+            for metric, value in enumerate(values):
+                if isinstance(value, (int, float)) and isfinite(value):
+                    observations.setdefault((region, band, metric), set()).add(month)
+    return any(len(months) >= 2 for months in observations.values())

@@ -11,7 +11,7 @@ from backend.app.agents import workbench
 from backend.app.api.routes_workbench import workbench_store
 from backend.app.main import create_app
 from backend.app.models.analysis_plan import AnalysisPlan
-from backend.app.models.workbench import PointsArtifact, TaskLayer, WorkbenchRun
+from backend.app.models.workbench import PointsArtifact, TaskLayer, TaskTable, WorkbenchRun
 from backend.app.services import analysis_engine, lab3
 from backend.app.services.workbench_store import WorkbenchStore
 
@@ -29,6 +29,52 @@ class WorkbenchTest(unittest.TestCase):
         accepted = self.client.post("/api/workbench/runs", json={"message": message, **context})
         self.assertEqual(accepted.status_code, 202, accepted.text)
         return self.client.get(f'/api/workbench/runs/{accepted.json()["id"]}').json()
+
+    def test_conversation_history_paginates_existing_runs_and_resumes_independent_threads(self):
+        base = "/api/workbench"
+        first_id = f"{1:032x}"
+        other_id = f"{20:032x}"
+        output = TaskTable(id="altitude", title="Elevation", headers=["m"], rows=[[7]])
+        for number in range(1, 11):
+            self.store.save(WorkbenchRun(
+                id=f"{number:032x}", message=f"Elevation turn {number}", status="complete",
+                created_at=f"2026-12-12T00:{number:02d}:00+00:00",
+                parent_run_id=f"{number - 1:032x}" if number > 1 else None,
+                tables=[output] if number == 1 else [],
+            ))
+        self.store.save(WorkbenchRun(id=other_id, message="Water", status="complete", created_at="2026-12-12T00:20:00+00:00"))
+        first_page = self.client.get(f"{base}/conversations?limit=1").json()
+        self.assertEqual([entry["id"] for entry in first_page["items"]], [other_id])
+        next_page = self.client.get(f"{base}/conversations", params={"before": first_page["before"], "limit": 1}).json()
+        conversation = next_page["items"][0]
+        self.assertEqual((conversation["id"], conversation["first_message"]), (first_id, "Elevation turn 1"))
+        latest = conversation["latest"]["id"]
+        self.assertIsNone(next_page["before"])
+
+        turns = self.client.get(f"{base}/runs/{latest}/ancestors").json()
+        self.assertEqual([turn["id"] for turn in turns], [f"{i:032x}" for i in range(9, 1, -1)])
+        earlier = self.client.get(f'{base}/runs/{turns[-1]["id"]}/ancestors').json()
+        self.assertEqual(earlier[0]["outputs"][0]["output_id"], output.id)
+
+        with patch.object(workbench, "choose_tool", return_value=("workspace_help", workbench.WorkspaceHelp(topic="visibility"), 40)):
+            resumed = self.execute("继续地形分析", parent_run_id=latest)
+            other = self.execute("继续水体分析", parent_run_id=other_id)
+        self.assertEqual((resumed["parent_run_id"], other["parent_run_id"]), (latest, other_id))
+        resumed_page = self.client.get(f"{base}/conversations").json()
+        self.assertEqual({entry["id"]: entry["latest"]["id"] for entry in resumed_page["items"]},
+                         {first_id: resumed["id"], other_id: other["id"]})
+
+        self.assertEqual(self.client.delete(f"{base}/conversations/{latest}").status_code, 404)
+        for _ in range(2):
+            self.assertEqual(self.client.delete(f"{base}/conversations/{first_id}").json(), {"id": first_id})
+        remaining = self.client.get(f"{base}/conversations").json()
+        self.assertEqual([entry["id"] for entry in remaining["items"]], [other_id])
+        self.assertEqual({run["id"] for run in self.client.get(f"{base}/runs").json()}, {other["id"], other_id})
+        self.assertEqual(self.client.get(f'{base}/runs/{resumed["id"]}/ancestors').status_code, 410)
+        self.assertEqual(self.client.post(f"{base}/runs", json={"message": "继续", "parent_run_id": latest}).status_code, 410)
+        csv = self.client.get(f"{base}/runs/{first_id}/tables/{output.id}.csv")
+        self.assertEqual(csv.status_code, 200)
+        self.assertIn("7", csv.content.decode("utf-8-sig"))
 
     def test_workbench_grouped_export_with_compatibility_routes_unmounted(self):
         plan = AnalysisPlan.model_validate({

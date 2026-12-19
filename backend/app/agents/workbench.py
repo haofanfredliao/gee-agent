@@ -14,7 +14,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from backend.app.agents.tool_dispatch import Clarification, choose_tool, tool_definitions
 from backend.app.services.earth_engine import current_project
 from backend.app.core.errors import WorkflowError
-from backend.app.models.analysis_plan import AnalysisInput, AnalysisPlan, AnnualEviStep, GroupStatsStep, MapPlan, PointsStep, RasterStep, Region, SavedRegion
+from backend.app.models.analysis_plan import (
+    AnalysisInput, AnalysisPlan, AnnualEviStep, GroupStatsStep, MapPlan, PointsStep, RasterStep, Region, SavedRegion,
+    ReadFeatureRowsStep, ZonalClassStatsStep,
+)
 from backend.app.models.event_search import EventMethodChoice, EventSearchRequest, QualityReference
 from backend.app.models.lab2 import AnnualEviSpec
 from backend.app.models.workbench import PointsArtifact, RasterOutputRef, TaskLayer, TaskStep, TaskTable, WorkbenchRequest, WorkbenchRun
@@ -110,7 +113,7 @@ ACTION_INTENTS = {
 
 ACTIONS = {
     "find_event_and_show": (EventSearchRequest, "Find a persistent high or low numeric signal at a data-selected location and time, then map a covering scene from another sensor. Where the user names a sensor family instead of a platform, consider two compatible collections."),
-    "execute_analysis_plan": (AnalysisPlan, "Perform explicit analysis, including preflight checks for missing bands, data and coverage. Preserve the exact requested selectors, even if unavailable. Returns validated computation or a specific data error."),
+    "execute_analysis_plan": (AnalysisPlan, "Perform analysis or multiple deliverables in one graph. A map plus a chart requires show_raster, a table-producing step and chart. Preserve the requested data, scope and dates."),
     "research_and_show_map": (ResearchMapRequest, "Check official Earth Engine sources and display a raster. Use for a turn requesting both deliverables. Include the prepared map plan when possible."),
     "answer_direct": (DirectAnswer, "Answer conversation or stable GIS concepts when no source check is requested or needed."),
     "workspace_help": (WorkspaceHelp, "Answer who you are, what this workbench does, or what assets it can access in this session. No lookup."),
@@ -150,6 +153,16 @@ asked to read asset entries. Use answer_direct for stable concepts. Check Earth 
 facts with research_gee, including method API references for how-to questions. Guide keys include {gee_knowledge.GUIDES}.
 Use research_and_show_map when both research and displaying a dataset are explicitly requested.
 Use show_map for display alone. A map deliverable must contain show_raster, not an arbitrary statistics table.
+Use show_raster when the user asks for map display. Prepared rasters already remain available as artifacts
+when the user asks to keep or reuse them. A map render takes one band or three RGB bands.
+Each show_raster input must have exactly one time period. For a follow-up requesting only a calculation,
+do not repeat a map display from the preceding turn.
+When a user requests both a map and a computed chart or table, use one execute_analysis_plan with both
+deliverables. Separate imagery used for display from time-series analysis when their bands or periods differ.
+A temporal curve requires multiple observations. When an intra-year trend has no requested cadence, use
+monthly raster periods, derive the requested index if necessary, reduce each period with a stats step, and
+set chart=line. Use lookback_months for a relative interval of complete months; reserve recent_available
+for a separate single-window display or analysis. Prefer a clear region-wide statistic and disclose the scope.
 Populate a region or an explicitly requested viewport when displaying a public catalogue raster.
 When correcting a plan, keep the requested deliverables and correct the invalid parameters.
 For natural color, load the red, green and blue bands in that order and set those bands in show_raster.
@@ -171,8 +184,29 @@ Do not invent dates. Use date_policy=recent_available only for delegated selecti
 Dates are start-inclusive and end-exclusive. Preserve the requested date, sensor, band, method and brief labels.
 Choose a single yearly raster for consecutive annual statistics, and only the requested metrics.
 Use attached references by ID and actual geometry. Use asset_raster for images and asset_table for tables/charts.
+For per-polygon class counts or ranking on an attached vector and categorical raster, use asset_raster and
+zonal_class_stats. Pass the vector asset ID as zones. When the referenced raster is clear and no band name
+was supplied, omit bands on asset_raster and band on zonal_class_stats; execution inspects actual bands and
+uses the only band if unambiguous. Omit name_field to discover the labels from the actual vector schema.
+Do not ask for a band name or region name field before inspecting these assets.
+For sampling in the winning zone, use select_zone with the requested ordering and stratified_sample with
+the exact training and validation counts. Use show_points to map sample points. Only include show_raster
+if the user separately asks to display imagery. Include both the ranking and sampling operations in one plan.
+When generating new samples, use the requested class raster and zone. Existing point references are only
+inputs for explicitly requested reuse, validation or comparison.
 Sample drawn points with sample_raster_points or read_point. For a drawing use the whole layer or the specified
 feature. When the user means one ambiguous feature, clarify with drawing_asset and shape.
+For bulk extraction at existing point locations, read_feature_rows then extract_raster_values from a single
+raster, with new output field names. It keeps all point records including masked measurements.
+To compare existing predicted and reference labels, read_feature_rows then compare_labels with both exact
+field names. If reference labels come from values at the same locations in a raster, add asset_raster
+(for an attached image) and extract_raster_values in between. Omit the extraction band only for a single-band
+source. These requests do not require training, resplitting, or selecting a small point subset.
+Bind attached or named data to its actual role and ID; it takes precedence over earlier sample sets.
+Use source=current for a user's reference to this conversation's saved samples only; preserve an explicit split.
+When a drawing limits the evaluation to points inside it, put the polygon or rectangle in regions.
+Omit regions when evaluating the full point set. A drawn area alone does not supply reference labels.
+If it is unclear whether a drawing restricts the samples or is meant to provide labels, clarify that distinction.
 For RF execution compose points/import_points, raster, sample_features, train_rf and requested classify/assess.
 Preserve supplied labels, years, scale, split, fraction, seed, thresholds and assessment requirements. Use saved
 splits when requested. A request to check point-set readiness alone uses inspect_sample_points.
@@ -367,6 +401,42 @@ def _requested_district_selection(run: WorkbenchRun) -> str | None:
     return None
 
 
+def _merge_map_and_analysis(map_plan: MapPlan, analysis_plan: AnalysisPlan) -> AnalysisPlan:
+    if map_plan.viewport_quote and analysis_plan.viewport_quote and map_plan.viewport_quote != analysis_plan.viewport_quote:
+        raise WorkflowError("deepseek_invalid_tool", "请用一个与本轮目标匹配的工具计划。")
+    existing_ids = {step.id for step in analysis_plan.steps}
+    renamed: dict[str, str] = {}
+    map_steps = []
+    for index, step in enumerate(map_plan.steps, start=1):
+        data = step.model_dump()
+        for field in ("raster", "categories", "rows", "from_stats", "zone", "features", "model", "samples"):
+            if field in data and data[field] in renamed:
+                data[field] = renamed[data[field]]
+        node_id = data["id"]
+        if node_id in existing_ids:
+            candidate = f"m_{node_id}"[:24]
+            if candidate in existing_ids:
+                candidate = f"map_s{index}"
+            renamed[node_id] = candidate
+            data["id"] = candidate
+        existing_ids.add(data["id"])
+        map_steps.append(data)
+    regions = [region.model_dump() for region in analysis_plan.regions]
+    for region in map_plan.regions:
+        dumped = region.model_dump()
+        if dumped not in regions:
+            regions.append(dumped)
+    try:
+        return AnalysisPlan.model_validate({
+            "regions": regions,
+            "steps": [*map_steps, *[step.model_dump() for step in analysis_plan.steps]],
+            "viewport_quote": analysis_plan.viewport_quote or map_plan.viewport_quote,
+            "chart": analysis_plan.chart,
+        })
+    except ValidationError as exc:
+        raise WorkflowError("deepseek_invalid_tool", "请用一个与本轮目标匹配的工具计划。") from exc
+
+
 def _combine_dispatch(calls):
     if calls.keys() == {"research_gee", "show_map"}:
         return "research_and_show_map", ResearchMapRequest(sources=calls["research_gee"].sources, plan=calls["show_map"])
@@ -374,7 +444,82 @@ def _combine_dispatch(calls):
         request = calls["research_and_show_map"]
         if request.plan is None or request.plan == calls["show_map"]:
             return "research_and_show_map", request.model_copy(update={"plan": calls["show_map"]})
+    if calls.keys() == {"show_map", "execute_analysis_plan"}:
+        return "execute_analysis_plan", _merge_map_and_analysis(calls["show_map"], calls["execute_analysis_plan"])
     raise WorkflowError("deepseek_invalid_tool", "请用一个与本轮目标匹配的工具计划。")
+
+
+_CHART_REQUEST = re.compile(
+    r"(?:画|绘制|生成|输出|给(?:我|出)?|计算|统计|做)[^。！？；，,;?!]{0,58}(?:曲线|折线图|柱状图|图表)"
+    r"|\b(?:plot|draw|chart|produce|make|generate)\b[^.?!;]{0,48}\b(?:chart|plot|curve|time series)\b",
+    re.I,
+)
+_MAP_REQUEST = re.compile(
+    r"(?:加载[^。！？；，,;?!]{0,45}(?:影像|地图|图层|栅格)|上图|加到地图|叠加到地图|显示到地图)"
+    r"|\b(?:add|load|show|display)\b[^.?!;]{0,55}\b(?:map|imagery)\b",
+    re.I,
+)
+_STRATIFIED_REQUEST = re.compile(r"分层(?:抽样|采样)|\bstratified sampl(?:e|es|ing)\b", re.I)
+_RANKED_ZONE_REQUEST = re.compile(
+    r"同分|选(?:择)?[^。！？；，,;?!]{0,35}(?:最多|最少|最大|较大|最小|较小)[^。！？；，,;?!]{0,18}(?:区|面)"
+    r"|\b(?:top-ranked|highest-ranked|lowest-ranked)\b",
+    re.I,
+)
+
+
+def _explicit_request(pattern: re.Pattern, message: str) -> str | None:
+    for clause in re.split(r"[。！？；，,;?!\n]", message):
+        match = pattern.search(clause)
+        if match and not re.search(r"不要|不用|无需|别|如何|怎么|解释|讲讲|\b(?:do not|don't|without|how to|explain)\b",
+                                   clause[:match.start()], re.I):
+            return match.group()
+    return None
+
+
+def _missing_plan_deliverables(plan: AnalysisPlan | None, message: str) -> list[str]:
+    missing = []
+    map_request = _explicit_request(_MAP_REQUEST, message)
+    if _explicit_request(_STRATIFIED_REQUEST, message) and _explicit_request(_RANKED_ZONE_REQUEST, message):
+        sampling = [step for step in plan.steps if step.op == "stratified_sample"] if plan else []
+        if not sampling:
+            missing.append("zonal_class_stats, select_zone and stratified_sample for the requested ranked-zone samples")
+        elif map_request and not any(step.show_points for step in sampling):
+            missing.append("show_points=true to add the requested sample points to the map")
+    chart_request = _explicit_request(_CHART_REQUEST, message)
+    if not chart_request:
+        return missing
+    if plan is None:
+        return [*missing, "the requested map layer and computed chart"] if map_request else missing
+    if not plan.chart:
+        missing.append("the requested chart and its data table")
+    elif plan.chart != "line" and re.search(r"折线图|曲线|\b(?:line chart|curve)\b", chart_request, re.I):
+        missing.append("a line chart as requested")
+    if map_request and not any(step.op == "show_raster" for step in plan.steps):
+        missing.append("the requested map layer")
+    return missing
+
+
+def _monthly_lookback(message: str) -> int | None:
+    clauses = re.split(r"[。！？；，,;?!\n]|然后|并且|同时|\b(?:and then|and (?=plot|draw|chart))\b", message, flags=re.I)
+    chart_clauses = [clause for clause in clauses if _explicit_request(_CHART_REQUEST, clause)]
+    if chart_clauses:
+        message = " ".join(chart_clauses)
+    if re.search(r"(?:19|20)\d{2}|逐年|按年|按周|逐周|逐日|逐景|每天|每景|\b(?:weekly|daily|yearly|annual|per scene)\b", message, re.I):
+        return None
+    chinese_ranges = re.findall(r"(?:过去的?|最近|近)\s*(\d+|[一二两三四五六七八九十半])\s*(年|个?月)", message)
+    if len(chinese_ranges) == 1:
+        amount, unit = chinese_ranges[0]
+        chinese = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+        if amount == "半":
+            return 6 if unit == "年" else None
+        months = (int(amount) if amount.isdigit() else chinese[amount]) * (12 if unit == "年" else 1)
+        return months if 1 <= months <= 72 else None
+    english_ranges = re.findall(r"\b(?:past|last)\s+(?:(\d+)\s+)?(months?|years?)\b", message, re.I)
+    if len(english_ranges) == 1:
+        amount, unit = english_ranges[0]
+        months = int(amount or 1) * (12 if unit.casefold().startswith("year") else 1)
+        return months if 1 <= months <= 72 else None
+    return None
 
 
 def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, current_sample=None, raster_run=None):
@@ -400,7 +545,30 @@ def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, 
         if cleaned and not ctx.run.conversation_title:
             ctx.run.conversation_title = cleaned[:80]
 
-    for attempt in range(2):
+    def plan_turn():
+        result = choose_tool(actions, tools, system, ctx.run.message, details, history=history,
+                             max_tokens=1500, usage_observer=ctx.record_model_usage, combine_calls=_combine_dispatch,
+                             title_observer=capture_title if ctx.run.conversation_title is None else None)
+        action, args, tokens = result
+        plan = args if isinstance(args, AnalysisPlan) else getattr(args, "plan", None)
+        metadata_question = isinstance(args, Clarification) and re.search(r"波段|区名字段|\b(?:band|field)\b", args.question, re.I)
+        attached = details.get("attached_assets", [])
+        read_metadata = metadata_question and sum(item["kind"] == "raster" for item in attached) == 1 and any(
+            item["kind"] in {"vector", "region"} for item in attached)
+        may_stop = isinstance(args, RegisteredWorkflow) or isinstance(args, Clarification) and not read_metadata
+        missing = [] if may_stop else _missing_plan_deliverables(plan, ctx.run.message)
+        if missing:
+            error = WorkflowError("deliverables_missing",
+                                  "计划缺少用户请求的交付物。Use execute_analysis_plan for "
+                                  + " and ".join(missing) + " in the same turn.")
+            error.total_tokens = tokens
+            error.previous_action = action
+            raise error
+        return result
+
+    logic_retries = 0
+    json_retries = 0
+    for attempt in range(3):
         started = perf_counter()
         ctx.run.model_calls += 1
         action = None
@@ -409,9 +577,7 @@ def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, 
         try:
             action, args, tokens = ctx.step(
                 "匹配任务和参数" if not attempt else "修正任务参数",
-                lambda: choose_tool(actions, tools, system, ctx.run.message, details, history=history,
-                                    max_tokens=1500, usage_observer=ctx.record_model_usage, combine_calls=_combine_dispatch,
-                                    title_observer=capture_title if ctx.run.conversation_title is None else None),
+                plan_turn,
             )
             options = dict(store=ctx.store, current_sample=current_sample, raster_run=raster_run)
             if isinstance(args, AnalysisPlan):
@@ -424,7 +590,15 @@ def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, 
             invalid_tokens = getattr(exc, "total_tokens", None)
             if invalid_tokens is not None:
                 ctx.run.total_tokens = (ctx.run.total_tokens or 0) + invalid_tokens
-            if exc.code not in {"plan_invalid", "deepseek_invalid_tool", "region_required"} or attempt:
+            if exc.code == "json_invalid":
+                if json_retries >= 1:
+                    raise
+                json_retries += 1
+            elif exc.code in {"plan_invalid", "deepseek_invalid_tool", "region_required", "deliverables_missing"}:
+                if logic_retries >= 1:
+                    raise
+                logic_retries += 1
+            else:
                 raise
             if exc.code == "region_required" and plan is not None:
                 if tokens is not None:
@@ -433,7 +607,10 @@ def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, 
                 if isinstance(args, ResearchMapRequest):
                     return action, args.model_copy(update={"plan": repaired})
                 return action, repaired
-            details = {**details, "previous_plan_errors": str(exc), "previous_action": action}
+            if exc.code == "deliverables_missing" or _missing_plan_deliverables(None, ctx.run.message):
+                actions = {"execute_analysis_plan": ACTIONS["execute_analysis_plan"]}
+                tools = tool_definitions(actions, compact=not full)
+            details = {**details, "previous_plan_errors": str(exc), "previous_action": getattr(exc, "previous_action", action)}
         else:
             if tokens is not None:
                 ctx.run.total_tokens = (ctx.run.total_tokens or 0) + tokens
@@ -574,6 +751,8 @@ def _authorize_region(region: Region, run: WorkbenchRun, *, previous=None, named
     if region.asset:
         if region.asset not in run.asset_ids:
             raise WorkflowError("region_required", "请选择已经加入本次上下文的研究区。")
+        if region.cloud_feature and region.cloud_feature.casefold() not in text:
+            raise WorkflowError("region_required", "请引用已保存的范围，或明确指定矢量要素 ID。")
         return region
     if region.saved:
         areas = previous.get((region.saved.source, region.saved.artifact), ())
@@ -609,6 +788,12 @@ def _authorize_region(region: Region, run: WorkbenchRun, *, previous=None, named
 
 
 def _authorize_plan(plan: AnalysisPlan, run: WorkbenchRun, *, store=None, current_sample=None, raster_run=None) -> AnalysisPlan:
+    if any(step.op == "show_raster" and len(step.bands) == 2 for step in plan.steps):
+        raise WorkflowError("plan_invalid", "show_raster requires one band or three RGB bands. Omit show_raster if the user only asked to keep the raster.")
+    if any(isinstance(step, ZonalClassStatsStep) and step.zones not in run.asset_ids for step in plan.steps):
+        raise WorkflowError("plan_invalid", "zonal_class_stats.zones must be an attached vector or drawing asset ID.")
+    if any(isinstance(step, ReadFeatureRowsStep) and step.asset and step.asset not in run.asset_ids for step in plan.steps):
+        raise WorkflowError("plan_invalid", "read_feature_rows.asset must be an attached asset ID.")
     if plan.viewport_quote and plan.viewport_quote.casefold() not in run.message.casefold():
         raise WorkflowError("region_required", "请明确是否按当前地图视野来限定分析范围。")
     if isinstance(plan, MapPlan) and not (plan.regions or plan.viewport_quote) and any(
@@ -623,8 +808,13 @@ def _authorize_plan(plan: AnalysisPlan, run: WorkbenchRun, *, store=None, curren
     named_boundary = connected and any(isinstance(step, GroupStatsStep) for step in plan.steps) and not re.search(
         r"附近|周边|周邊|大概|\b(?:near|around|approximate)\b", run.message, re.I,
     )
-    return plan.model_copy(update={"regions": [_authorize_region(region, run, previous=previous,
-                                                                 named_boundary=named_boundary) for region in plan.regions]})
+    authorized = plan.model_copy(update={"regions": [_authorize_region(region, run, previous=previous,
+                                                                         named_boundary=named_boundary) for region in plan.regions]})
+    if plan.chart == "line" and (months := _monthly_lookback(run.message)):
+        authorized = analysis_engine.bind_monthly_lookback(authorized, months)
+    analysis_engine.validate_plan_datasets(authorized, run.message)
+    analysis_engine.validate_map_periods(authorized, raster_run)
+    return analysis_engine.complete_raster_inputs(authorized)
 
 
 EVENT_METHOD_SYSTEM = (
@@ -744,7 +934,9 @@ def execute_run(run: WorkbenchRun, store: WorkbenchStore) -> None:
         display_targets = raster_display.layer_targets(store, parents, run.selected_raster, linked_rasters)
         run.references = [assets.analysis_source(item) for item in references]
         details = {"attached_assets": [{"id": item.id, "title": item.title, "kind": item.kind, "gee_id": item.gee_id,
-                                        "bands": item.metadata.get("bands"), "columns": item.metadata.get("columns"),
+                                        "bands": item.metadata.get("bands"),
+                                        "columns": item.metadata.get("columns") or item.metadata.get("fields"),
+                                        **({"point_count": item.metadata["point_count"]} if "point_count" in item.metadata else {}),
                                         **({"scope": item.drawing.scope, "drawing_features": [
                                             {"id": f.id, "name": f.name, "type": f.geometry.type}
                                             for f in item.drawing.features]} if item.drawing else {})}
@@ -825,7 +1017,9 @@ def execute_run(run: WorkbenchRun, store: WorkbenchStore) -> None:
     except Exception as exc:
         run.error_code = exc.code if isinstance(exc, WorkflowError) else "execution_error"
         run.status = "needs_input" if run.error_code in {"region_required", "point_required", "dates_required", "map_period_missing", "event_dates_required", "registered_reference_required", "sample_reference_missing", "raster_reference_missing", "evi_reference_missing", "map_layer_required", "display_bands_required"} else "failed"
-        run.reply = "这次没有生成可执行的计划。请明确要交付的图层、表格或其他结果。" if run.error_code == "plan_invalid" else _error_text(exc)
+        run.reply = "任务计划未通过校验。运行详情列出了失败步骤。" if run.error_code in {"plan_invalid", "json_invalid"} else _error_text(exc)
+        if run.error_code == "deliverables_missing":
+            run.reply = "这次的计划未能覆盖你要求的全部交付物，未继续执行不完整的分析。"
     finally:
         if execution_start is not None:
             run.execution_seconds = round(perf_counter() - execution_start, 3)

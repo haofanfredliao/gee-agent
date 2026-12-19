@@ -107,6 +107,17 @@ class RunSummary(BaseModel):
     outputs: list[RunOutput] = Field(default_factory=list)
 
 
+class ConversationSummary(BaseModel):
+    id: str
+    latest: RunSummary
+    first_message: str
+
+
+class ConversationPage(BaseModel):
+    items: list[ConversationSummary]
+    before: str | None = None
+
+
 class WorkbenchRun(RunSummary):
     action: str | None = None
     intent: Literal["answer", "knowledge", "inspect_workspace", "map", "analysis", "clarify"] | None = None

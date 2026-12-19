@@ -122,7 +122,8 @@ def validate_raster(run, case):
 
         composite = images.map(clear).median()
         green, nir = composite.select("B3"), composite.select("B8")
-        ndwi = green.subtract(nir).divide(green.add(nir)).rename("NDWI")
+        total = green.add(nir)
+        ndwi = green.subtract(nir).divide(total).updateMask(green.gte(0).And(nir.gte(0)).And(total.gt(0))).rename("NDWI")
         expected = reduction(ndwi, ee.Reducer.mean(), spec["bbox"], scale, projection)["NDWI"]
         assert len(table.rows) == 1
         same_number(table.rows[0][3], expected)

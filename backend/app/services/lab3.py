@@ -1,14 +1,11 @@
 """Earth Engine operations for the course sampling and validation exercises."""
 
-from collections import defaultdict
-from math import ceil
-from random import Random
-
 import ee
 from pydantic import BaseModel
 
 from backend.app.core.errors import WorkflowError
 from backend.app.services.lab2 import DISTRICT_ASSET, LAND_USE_ASSET, initialize_gee
+from backend.app.services.label_points import SampleCounts, split_samples
 
 VALIDATION_ASSET = "projects/ee-hku-geog7310/assets/samples_LUMHK"
 
@@ -17,12 +14,6 @@ class DistrictRank(BaseModel):
     name: str
     class_count: int
     area_km2: float
-
-
-class SampleCounts(BaseModel):
-    code: int
-    training: int
-    validation: int
 
 
 class ValidationResult(BaseModel):
@@ -50,27 +41,6 @@ def rank_districts() -> list[DistrictRank]:
     if not rows:
         raise WorkflowError("no_district_data", "课程数据中没有可用于排序的行政区。")
     return sorted(rows, key=lambda row: (-row.class_count, -row.area_km2, row.name))
-
-
-def split_samples(features: list[dict], training: int, validation: int, seed: int) -> tuple[list[SampleCounts], dict]:
-    by_code: dict[int, set[tuple[float, float]]] = defaultdict(set)
-    for feature in features:
-        by_code[int(feature["properties"]["code"])].add(tuple(feature["geometry"]["coordinates"]))
-
-    rng = Random(seed)
-    counts, points = [], []
-    for code, coordinates in sorted(by_code.items()):
-        group = sorted(coordinates)
-        rng.shuffle(group)
-        take = group[:training + validation]
-        train_count = ceil(len(take) * training / (training + validation))
-        counts.append(SampleCounts(code=code, training=train_count, validation=len(take) - train_count))
-        for index, point in enumerate(take):
-            points.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": list(point)},
-                           "properties": {"code": code, "split": "training" if index < train_count else "validation"}})
-    if not counts:
-        raise WorkflowError("no_samples", "选中的行政区没有可抽取的土地利用像元。")
-    return counts, {"type": "FeatureCollection", "features": points}
 
 
 def sample_district(district: str, training: int, validation: int, seed: int) -> tuple[list[SampleCounts], dict]:
