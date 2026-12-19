@@ -1,0 +1,11 @@
+{
+  "name": "codex-bridge",
+  "displayName": "Codex CLI Bridge",
+  "description": "Connect Antigravity to the local OpenAI Codex CLI via MCP (@anhnguyen0905/codex-mcp) to delegate tasks, resume existing Codex sessions, run read-only code reviews, and inspect local Codex conversation history.",
+  "version": "0.1.0",
+  "suggestedPrompts": [
+    "Check Codex CLI health and list recent Codex sessions for this project",
+    "Read my latest Codex conversation in this project so we can continue from where it left off",
+    "Ask Codex to do a read-only code review of my uncommitted changes"
+  ]
+}

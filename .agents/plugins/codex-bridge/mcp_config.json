@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cli": {
+      "command": "npx",
+      "args": ["-y", "@anhnguyen0905/codex-mcp"]
+    }
+  }
+}
