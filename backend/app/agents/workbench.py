@@ -1,5 +1,6 @@
 """A single model dispatch, followed by persisted, dependency-aware tool execution."""
 
+import json
 import logging
 import os
 import re
@@ -22,7 +23,7 @@ from backend.app.models.event_search import EventMethodChoice, EventSearchReques
 from backend.app.models.lab2 import AnnualEviSpec
 from backend.app.models.workbench import PointsArtifact, RasterOutputRef, TaskLayer, TaskStep, TaskTable, WorkbenchRequest, WorkbenchRun
 from backend.app.models.workspace_assets import AssetId
-from backend.app.services import analysis_engine, event_search, gee_knowledge, lab2, lab3, public_catalog, raster_display, region_resolution, workspace_assets as assets
+from backend.app.services import analysis_engine, code_sandbox, event_search, gee_knowledge, lab2, lab3, public_catalog, raster_display, region_resolution, workspace_assets as assets
 from backend.app.services.workbench_store import WorkbenchStore
 
 log = logging.getLogger(__name__)
@@ -107,7 +108,7 @@ CAPABILITIES = ("可以浏览 Earth Engine 数据目录和有权读取的项目�
 ACTION_INTENTS = {
     "answer_direct": "answer", "workspace_help": "answer", "inspect_assets": "inspect_workspace",
     "research_gee": "knowledge", "research_and_show_map": "map", "find_event_and_show": "map", "show_map": "map", "clarify": "clarify",
-    "raster_display": "map",
+    "raster_display": "map", "run_gee_python": "analysis",
 }
 
 
@@ -126,6 +127,66 @@ ACTIONS = {
 }
 DISPLAY_ACTIONS = {**ACTIONS, "raster_display": (raster_display.RasterDisplayRequest,
     "Inspect or change the display of an existing map_layers entry. Keeps the saved scene, time, region and masks.")}
+SANDBOX_ACTION = {
+    "run_gee_python": (
+        code_sandbox.CodeSandboxRequest,
+        "Run Earth Engine Python code in a verified execution-and-recovery sandbox for ANY Earth Engine data loading, "
+        "filtering, compositing, spectral index (NDVI/EVI/NDWI/LST), statistics, area/length calculation, sampling, "
+        "classification, regression, time series, or new map layer generation (via emit_layer / emit_table / load_asset). "
+        "Supports attached workspace assets and previous-turn outputs/references seamlessly.",
+    )
+}
+SINGLE_TRACK_ACTIONS = {
+    "run_gee_python": SANDBOX_ACTION["run_gee_python"],
+    "answer_direct": ACTIONS["answer_direct"],
+    "workspace_help": ACTIONS["workspace_help"],
+    "inspect_assets": ACTIONS["inspect_assets"],
+    "research_gee": ACTIONS["research_gee"],
+    "clarify": ACTIONS["clarify"],
+    "registered_workflow": ACTIONS["registered_workflow"],
+}
+SINGLE_TRACK_DISPLAY_ACTIONS = {
+    **SINGLE_TRACK_ACTIONS,
+    "raster_display": DISPLAY_ACTIONS["raster_display"],
+}
+SANDBOX_SYSTEM = (
+    "\nWhen the user requests a quantitative Earth Engine calculation, classification, regression, vector length/area, "
+    "image count, custom spectral formula, or any dataset not in the fixed Supported analysis datasets list above "
+    "(and does not specifically ask for interactive map layers/charts via typed operators), call run_gee_python "
+    "directly. Do NOT fall back to research_gee or clarify when the user already gave enough parameters to compute "
+    "the answer in Earth Engine Python."
+)
+SINGLE_TRACK_SYSTEM = f"""Select the single best tool for the latest user request:
+- Use run_gee_python for ALL Earth Engine data loading, filtering, compositing, spectral indices (NDVI/EVI/NDWI/LST),
+  statistics, area/length calculations, classification, time series, and generating new map layers or tables.
+  The sandbox has load_asset(asset_id) for all attached_assets (explicit_reference) as well as last_turn_outputs and
+  last_turn_references (from the previous turn), and emits map layers via emit_layer(...).
+  Do NOT call clarify merely because dates or a specific satellite sensor were omitted when a sensible recent/standard
+  default can be computed and disclosed, or because the user refers back to a polygon/layer from the previous turn.
+- Use raster_display ONLY when map_layers is present and the user asks to adjust the visual styling, bands, brightness,
+  or inspect pixel values of an ALREADY mapped layer without recomputing.
+- Use answer_direct for conceptual GIS/remote sensing questions, general conversation requiring zero Earth Engine calls,
+  OR requests clearly outside Earth Engine's data capabilities — such as listing named POIs, famous landmarks, buildings,
+  or businesses inside a polygon (Earth Engine has satellite imagery and land-cover rasters, not a POI/landmark name database;
+  briefly explain this boundary and offer an executable alternative such as land-cover composition analysis instead of calling run_gee_python).
+- Use workspace_help for platform identity, capabilities, or session visibility.
+- Use inspect_assets only when explicitly asked to list or search workspace or GEE project assets (read-only).
+- Use research_gee ONLY for read-only official Earth Engine dataset/API documentation lookups (guide keys: {gee_knowledge.GUIDES}).
+  Never use research_gee for quantitative calculations or map generation.
+- Use clarify ONLY when there is genuine ambiguity (e.g., multiple unnamed features to pick from, or missing subjective
+  classification weights/criteria that cannot be reasonably defaulted).
+- Use registered_workflow ONLY when the user explicitly names a preconfigured course/compatibility workflow.
+"""
+
+
+def legacy_ee_routing_enabled() -> bool:
+    """Rollback switch: when True, exposes legacy typed EE routing actions alongside sandbox."""
+    return os.getenv("WORKBENCH_LEGACY_EE_ROUTING", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def single_track_routing_enabled() -> bool:
+    """Single-track mode is active whenever sandbox is enabled and legacy EE routing is not forced on."""
+    return code_sandbox.sandbox_enabled() and not legacy_ee_routing_enabled()
 REGISTERED_ACTIONS = {
     "preview_scenes": (AnnualEviSpec, "Preview Hong Kong annual Sentinel-2 scene count and cloud metadata."),
     "rank_and_sample_district": (SamplingArgs, "Rank the Hong Kong districts by 2021 land-use class diversity, break ties by area, and draw disjoint training/validation points. Include course validation only if explicitly requested."),
@@ -137,6 +198,16 @@ FULL_TOOLS = tool_definitions(ACTIONS)
 TOOLS = tool_definitions(ACTIONS, compact=True)
 FULL_DISPLAY_TOOLS = tool_definitions(DISPLAY_ACTIONS)
 DISPLAY_TOOLS = tool_definitions(DISPLAY_ACTIONS, compact=True)
+SANDBOX_ACTIONS = {**ACTIONS, **SANDBOX_ACTION}
+SANDBOX_DISPLAY_ACTIONS = {**DISPLAY_ACTIONS, **SANDBOX_ACTION}
+FULL_SANDBOX_TOOLS = tool_definitions(SANDBOX_ACTIONS)
+SANDBOX_TOOLS = tool_definitions(SANDBOX_ACTIONS, compact=True)
+FULL_SANDBOX_DISPLAY_TOOLS = tool_definitions(SANDBOX_DISPLAY_ACTIONS)
+SANDBOX_DISPLAY_TOOLS = tool_definitions(SANDBOX_DISPLAY_ACTIONS, compact=True)
+FULL_SINGLE_TRACK_TOOLS = tool_definitions(SINGLE_TRACK_ACTIONS)
+SINGLE_TRACK_TOOLS = tool_definitions(SINGLE_TRACK_ACTIONS, compact=True)
+FULL_SINGLE_TRACK_DISPLAY_TOOLS = tool_definitions(SINGLE_TRACK_DISPLAY_ACTIONS)
+SINGLE_TRACK_DISPLAY_TOOLS = tool_definitions(SINGLE_TRACK_DISPLAY_ACTIONS, compact=True)
 CATALOG = "\n".join(f"{item.id} ({', '.join(item.aliases)}): {', '.join(item.bands)}"
                     for item in analysis_engine.DATASETS)
 SYSTEM = f"""Select a tool that delivers everything explicitly requested in the latest message. When the user asks
@@ -236,6 +307,20 @@ def new_run(request: WorkbenchRequest, store: WorkbenchStore) -> WorkbenchRun:
                        selected_district=request.district, product_id=request.product_id, parent_run_id=request.parent_run_id,
                        viewport=request.viewport, selected_raster=request.selected_raster)
     store.save(run)
+    if request.clicked_suggestion is not None:
+        print(
+            json.dumps(
+                {
+                    "severity": "INFO",
+                    "event": "suggestion_clicked",
+                    "run_id": run.id,
+                    "source_run_id": request.clicked_suggestion.source_run_id,
+                    "text": request.clicked_suggestion.text,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
     return run
 
 
@@ -524,14 +609,35 @@ def _monthly_lookback(message: str) -> int | None:
 
 def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, current_sample=None, raster_run=None):
     full = os.getenv("GEE_WORKBENCH_FULL_SCHEMA") == "1"
-    if details.get("map_layers"):
-        actions = DISPLAY_ACTIONS
-        tools = FULL_DISPLAY_TOOLS if full else DISPLAY_TOOLS
-        system = DISPLAY_SYSTEM + SYSTEM
+    use_sandbox = code_sandbox.sandbox_enabled()
+    single_track = single_track_routing_enabled()
+    if single_track:
+        if details.get("map_layers"):
+            actions = SINGLE_TRACK_DISPLAY_ACTIONS
+            tools = FULL_SINGLE_TRACK_DISPLAY_TOOLS if full else SINGLE_TRACK_DISPLAY_TOOLS
+            system = DISPLAY_SYSTEM + "\n" + SINGLE_TRACK_SYSTEM
+        else:
+            actions = SINGLE_TRACK_ACTIONS
+            tools = FULL_SINGLE_TRACK_TOOLS if full else SINGLE_TRACK_TOOLS
+            system = SINGLE_TRACK_SYSTEM
+    elif details.get("map_layers"):
+        if use_sandbox:
+            actions = SANDBOX_DISPLAY_ACTIONS
+            tools = FULL_SANDBOX_DISPLAY_TOOLS if full else SANDBOX_DISPLAY_TOOLS
+            system = DISPLAY_SYSTEM + SYSTEM + SANDBOX_SYSTEM
+        else:
+            actions = DISPLAY_ACTIONS
+            tools = FULL_DISPLAY_TOOLS if full else DISPLAY_TOOLS
+            system = DISPLAY_SYSTEM + SYSTEM
     else:
-        actions = ACTIONS
-        tools = FULL_TOOLS if full else TOOLS
-        system = SYSTEM
+        if use_sandbox:
+            actions = SANDBOX_ACTIONS
+            tools = FULL_SANDBOX_TOOLS if full else SANDBOX_TOOLS
+            system = SYSTEM + SANDBOX_SYSTEM
+        else:
+            actions = ACTIONS
+            tools = FULL_TOOLS if full else TOOLS
+            system = SYSTEM
     if _uses_connected_product(ctx.run):
         system += "\n" + REGISTERED_SYSTEM + (
             "\nThe user references a connected vegetation product. To reuse it use annual_evi with source=current. "
@@ -555,7 +661,11 @@ def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, 
         attached = details.get("attached_assets", [])
         read_metadata = metadata_question and sum(item["kind"] == "raster" for item in attached) == 1 and any(
             item["kind"] in {"vector", "region"} for item in attached)
-        may_stop = isinstance(args, RegisteredWorkflow) or isinstance(args, Clarification) and not read_metadata
+        may_stop = (
+            single_track
+            or isinstance(args, (RegisteredWorkflow, code_sandbox.CodeSandboxRequest))
+            or isinstance(args, Clarification) and not read_metadata
+        )
         missing = [] if may_stop else _missing_plan_deliverables(plan, ctx.run.message)
         if missing:
             error = WorkflowError("deliverables_missing",
@@ -607,7 +717,7 @@ def _dispatch(ctx: RunContext, details: dict, history: list[dict[str, str]], *, 
                 if isinstance(args, ResearchMapRequest):
                     return action, args.model_copy(update={"plan": repaired})
                 return action, repaired
-            if exc.code == "deliverables_missing" or _missing_plan_deliverables(None, ctx.run.message):
+            if not single_track and (exc.code == "deliverables_missing" or _missing_plan_deliverables(None, ctx.run.message)):
                 actions = {"execute_analysis_plan": ACTIONS["execute_analysis_plan"]}
                 tools = tool_definitions(actions, compact=not full)
             details = {**details, "previous_plan_errors": str(exc), "previous_action": getattr(exc, "previous_action", action)}
@@ -949,6 +1059,32 @@ def execute_run(run: WorkbenchRun, store: WorkbenchStore) -> None:
             details["current_sample_regions"] = [item.name for item in point_areas]
         if display_targets:
             details["map_layers"] = {key: target.context(run.selected_raster) for key, target in display_targets.items()}
+        if parents:
+            last_with_outputs = next((p for p in parents if p.layers or p.rasters or p.tables), None)
+            if last_with_outputs is not None:
+                last_outputs = [
+                    {"asset_id": f"prev_{layer.url.rsplit('/', 1)[-1]}", "title": layer.title, "kind": "raster"}
+                    for layer in last_with_outputs.layers if "/rasters/" in layer.url
+                ] + [
+                    {"asset_id": f"prev_{tbl.id}", "title": tbl.title, "kind": "table"}
+                    for tbl in last_with_outputs.tables
+                ]
+                if last_outputs:
+                    details["last_turn_outputs"] = last_outputs
+            last_with_refs = next((p for p in parents if p.asset_ids), None)
+            if last_with_refs is not None:
+                explicit_ids = set(run.asset_ids)
+                prev_refs = []
+                for prev_id in last_with_refs.asset_ids:
+                    if prev_id in explicit_ids:
+                        continue
+                    try:
+                        prev_asset = assets.asset_get(store, prev_id)
+                    except WorkflowError:
+                        continue
+                    prev_refs.append({"asset_id": prev_asset.id, "title": prev_asset.title, "kind": prev_asset.kind})
+                if prev_refs:
+                    details["last_turn_references"] = prev_refs
         action, args = _dispatch(ctx, details, history, current_sample=current_sample, raster_run=raster_run)
         use_registered = isinstance(args, RegisteredWorkflow)
         if use_registered:
@@ -963,6 +1099,8 @@ def execute_run(run: WorkbenchRun, store: WorkbenchStore) -> None:
                 ))
                 if tokens is not None:
                     run.total_tokens = (run.total_tokens or 0) + tokens
+                if isinstance(args, AnalysisPlan):
+                    args = _authorize_plan(args, run, store=store, current_sample=current_sample, raster_run=raster_run)
             finally:
                 run.model_seconds = round((run.model_seconds or 0) + perf_counter() - started, 3)
         run.action = action
@@ -996,6 +1134,15 @@ def execute_run(run: WorkbenchRun, store: WorkbenchStore) -> None:
                 shapes = ("polygon", "rectangle") if args.shape == "area" else (args.shape,)
                 if drawing:
                     run.geometry_choices = [assets.analysis_source(drawing, item) for item in assets.drawing_features(drawing, *shapes)]
+        elif isinstance(args, code_sandbox.CodeSandboxRequest):
+            asset_cards, asset_inputs = code_sandbox.build_sandbox_assets(store, references, parents)
+            run.reply = code_sandbox.execute_code_sandbox(
+                ctx,
+                args,
+                asset_context=asset_cards or None,
+                asset_inputs=asset_inputs or None,
+                parents=parents,
+            )
         elif isinstance(args, AnalysisPlan):
             run.analysis_plan = args
             latest = any(isinstance(step, PointsStep) and step.source == "latest" for step in args.steps)
@@ -1024,3 +1171,24 @@ def execute_run(run: WorkbenchRun, store: WorkbenchStore) -> None:
         if execution_start is not None:
             run.execution_seconds = round(perf_counter() - execution_start, 3)
         ctx.save()
+        failed_steps = [{"title": s.title, "error": s.error} for s in run.steps if s.status == "failed"]
+        print(
+            json.dumps(
+                {
+                    "severity": "WARNING" if run.status in {"failed", "needs_input"} else "INFO",
+                    "event": "workbench_run",
+                    "run_id": run.id,
+                    "parent_run_id": run.parent_run_id,
+                    "action": run.action,
+                    "status": run.status,
+                    "error_code": run.error_code,
+                    "asset_ids": run.asset_ids,
+                    "model_calls": run.model_calls,
+                    "execution_seconds": run.execution_seconds,
+                    "failed_steps": failed_steps,
+                },
+                ensure_ascii=False,
+                default=str,
+            ),
+            flush=True,
+        )

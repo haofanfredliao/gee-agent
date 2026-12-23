@@ -737,9 +737,9 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
     void api<RunSummary[]>(runsUrl).then(setHistory).catch(() => undefined);
   }
 
-  async function send(event: FormEvent) {
-    event.preventDefault();
-    if (!message.trim() || working || submitting.current || runId && !current) return;
+  async function submitMessage(text: string, clickedSuggestion?: {source_run_id: string; text: string}) {
+    const trimmed = text.trim();
+    if (!trimmed || working || submitting.current || runId && !current) return;
     submitting.current = true;
     setAgentError('');
     setSending(true);
@@ -751,9 +751,10 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
       const selected_raster = result ? {run_id: result[1], artifact_id: result[2]}
         : asset?.ref === 'run_raster' && asset.run_id && asset.output_id
           ? {run_id: asset.run_id, artifact_id: asset.output_id} : null;
-      const next = await api<RunSummary>(runsUrl, {message: message.trim(), asset_ids: frozen.map(item => item.id),
+      const next = await api<RunSummary>(runsUrl, {message: trimmed, asset_ids: frozen.map(item => item.id),
                                                    parent_run_id: runId || null, product_id: current?.product_id ?? null,
-                                                   viewport: viewport.current, selected_raster});
+                                                   viewport: viewport.current, selected_raster,
+                                                   ...(clickedSuggestion ? {clicked_suggestion: clickedSuggestion} : {})});
       restoreContext.current = false;
       setHistory(old => [next, ...old.filter(item => item.id !== next.id)].slice(0, 20));
       if (current) setAncestors(old => [...old, current]);
@@ -764,6 +765,11 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
       setMessage('');
     } catch (e) {setAgentError(getError(e));}
     finally {submitting.current = false; setSending(false);}
+  }
+
+  function send(event: FormEvent) {
+    event.preventDefault();
+    void submitMessage(message);
   }
 
   const choices = new Map<string, ComposerReference>();
@@ -896,7 +902,7 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
       {agentOpen && <AgentPane workspaceId={id} active={current} activeSummary={history.find(item => item.id === runId)}
         runId={runId} ancestors={ancestors} refs={refs} openingLocked={sending}
         hasOlder={hasOlder} loadingOlder={loadingOlder} loadOlder={loadOlderTurns} historyError={historyError}
-        pending={sending || working && !current} message={message} now={now} error={agentError} onMessage={setMessage} send={send}
+        pending={sending || working && !current} message={message} now={now} error={agentError} onMessage={setMessage} send={send} onFollowUp={text => void submitMessage(text, runId ? {source_run_id: runId, text} : undefined)}
         options={[...choices.values()]} onReference={attachReference} onViewReference={viewReference}
         onViewSource={showSource} onPickGeometry={pickGeometry} onPickPlace={pickPlace}
         onViewOutput={(id, item) => {

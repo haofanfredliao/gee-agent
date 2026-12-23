@@ -59,6 +59,8 @@ def gee_read(operation):
             raise WorkflowError("gee_asset_unavailable", "无法读取该 GEE 资产。请核对 ID 和访问权限。", status) from exc
         if status == 429:
             raise WorkflowError("gee_quota", "Earth Engine 请求达到限制，请稍后重试。", 429) from exc
+        if "memory limit" in str(exc).lower():
+            raise WorkflowError("gee_memory_limit", "Earth Engine 计算超出内存限制，请先缩小范围或筛选后再试。", 502) from exc
         raise WorkflowError("gee_read_failed", "Earth Engine 未能读取该数据，请检查连接或资产。", 502) from exc
 
 
@@ -387,8 +389,15 @@ def describe_asset(store, asset_id: str, map_only: bool = False) -> dict:
             first = collection.limit(1).getInfo()["features"]
             if not first:
                 return {"bounds": None, "fields": [], "feature_count": 0}
-            return {"bounds": _bounds(collection.geometry(1)), "fields": list(first[0]["properties"]),
-                    "feature_count": collection.size().getInfo()}
+            feature_count = collection.size().getInfo()
+            bounds = None
+            if isinstance(feature_count, int) and feature_count <= 20_000:
+                try:
+                    bounds = _bounds(collection.geometry(1))
+                except ee.EEException:
+                    bounds = None
+            return {"bounds": bounds, "fields": list(first[0]["properties"]),
+                    "feature_count": feature_count}
         details.update(_previews.read((store.path, current_project(), asset_id), lambda: gee_read(read_vector)))
         details["layer_url"] = f"/api/workbench/assets/{asset.id}/layer"
     preview_metadata = {key: details[key] for key in ("bands", "fields", "scale", "crs", "periods", "bounds") if key in details}

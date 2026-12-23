@@ -36,6 +36,9 @@ def elevation(node, band="elevation"):
 
 class AnalysisPlanTest(unittest.TestCase):
     def setUp(self):
+        legacy_env = patch.dict("os.environ", {"WORKBENCH_LEGACY_EE_ROUTING": "1"})
+        legacy_env.start()
+        self.addCleanup(legacy_env.stop)
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.store = WorkbenchStore(Path(temporary.name) / "analysis.sqlite3")

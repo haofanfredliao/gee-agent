@@ -48,6 +48,7 @@ interface Props {
   error: string;
   onMessage: (message: string) => void;
   send: (event: FormEvent) => void;
+  onFollowUp?: (message: string) => void;
   removeRef: (id: string) => void;
   open: (view: PlotView) => void;
   pin: (asset: NewAsset) => void;
@@ -93,7 +94,7 @@ function SourceLink({source, open}: {source: AnalysisSource; open: (source: Anal
   </button>;
 }
 
-function Turn({run, workspaceId, now, open, pin, onViewSource, onPickGeometry, onPickPlace, onViewOutput}: Pick<Props, 'workspaceId' | 'now' | 'open' | 'pin' | 'onViewSource' | 'onViewOutput'> & Partial<Pick<Props, 'onPickGeometry' | 'onPickPlace'>> & {run: TaskRun}) {
+function Turn({run, workspaceId, now, open, pin, onViewSource, onPickGeometry, onPickPlace, onViewOutput, onFollowUp, followUpDisabled}: Pick<Props, 'workspaceId' | 'now' | 'open' | 'pin' | 'onViewSource' | 'onViewOutput'> & Partial<Pick<Props, 'onPickGeometry' | 'onPickPlace' | 'onFollowUp'>> & {run: TaskRun; followUpDisabled?: boolean}) {
   const running = busyRun(run.status);
   const coverageWarning = run.error_code === 'event_no_matching_scene' || run.error_code === 'no_scenes';
   const mapReady = run.status === 'complete' && run.layers.length > 0;
@@ -160,15 +161,36 @@ function Turn({run, workspaceId, now, open, pin, onViewSource, onPickGeometry, o
         <DataTable table={{id: 'coverage', title: '各类样本数', headers: ['地类', '训练点', '留出点'], sources: [],
                            rows: quality.class_support.map(row => [row.code, row.training, row.held_out])}} />
       </details>}
-      {table && <div className="result-card">
-        <header><strong>{table.title}</strong><span className="small muted">{table.rows.length} 行</span></header>
-        {showPlot && draft ? <Plot table={table} spec={draft} compact /> : <DataTable table={table} limit={3} />}
-        <div className="actions wrap"><button onClick={() => plot()}>{showPlot ? '展开图表' : '查看表格／绘图'}</button>
-          <a className="button" href={scopedUrl(workspaceId, `${runsUrl}/${run.id}/tables/${table.id}.csv`)}>CSV</a>
-          <button onClick={() => pin({ref: 'run_table', run_id: run.id, output_id: table.id})}>保存统计表</button></div>
-        {run.tables.length > 1 && <details className="other-tables"><summary>其他结果表</summary>
-          {run.tables.slice(0, -1).map(item => <button key={item.id} onClick={() => plot(item)}>{item.title}</button>)}</details>}
-      </div>}
+      {table && (table.rows.length === 1 && Boolean(reply) && !showPlot ? (
+        <details className="other-tables">
+          <summary>数据表 · {table.title}（{table.rows.length} 行）</summary>
+          <DataTable table={table} limit={3} />
+          <div className="actions wrap"><button onClick={() => plot()}>查看表格／绘图</button>
+            <a className="button" href={scopedUrl(workspaceId, `${runsUrl}/${run.id}/tables/${table.id}.csv`)}>CSV</a>
+            <button onClick={() => pin({ref: 'run_table', run_id: run.id, output_id: table.id})}>保存统计表</button></div>
+          {run.tables.length > 1 && <details className="other-tables"><summary>其他结果表</summary>
+            {run.tables.slice(0, -1).map(item => <button key={item.id} onClick={() => plot(item)}>{item.title}</button>)}</details>}
+        </details>
+      ) : (
+        <div className="result-card">
+          <header><strong>{table.title}</strong><span className="small muted">{table.rows.length} 行</span></header>
+          {showPlot && draft ? <Plot table={table} spec={draft} compact /> : <DataTable table={table} limit={3} />}
+          <div className="actions wrap"><button onClick={() => plot()}>{showPlot ? '展开图表' : '查看表格／绘图'}</button>
+            <a className="button" href={scopedUrl(workspaceId, `${runsUrl}/${run.id}/tables/${table.id}.csv`)}>CSV</a>
+            <button onClick={() => pin({ref: 'run_table', run_id: run.id, output_id: table.id})}>保存统计表</button></div>
+          {run.tables.length > 1 && <details className="other-tables"><summary>其他结果表</summary>
+            {run.tables.slice(0, -1).map(item => <button key={item.id} onClick={() => plot(item)}>{item.title}</button>)}</details>}
+        </div>
+      ))}
+      {onFollowUp && run.status === 'complete' && Boolean(run.suggested_next_steps?.length) && (
+        <div className="actions wrap next-steps" aria-label="建议下一步">
+          {run.suggested_next_steps!.map(step => (
+            <button key={step} type="button" disabled={followUpDisabled} onClick={() => onFollowUp(step)}>
+              {step} ↗
+            </button>
+          ))}
+        </div>
+      )}
       {(run.rasters.length > 0 || run.sample_run_id && run.layers.some(layer => layer.kind === 'points') || run.product_id && run.layers.some(layer => layer.kind === 'raster') ||
         run.layers.some(layer => layer.url.includes('/rasters/'))) && <details className="other-tables">
         <summary>保存分析产物</summary>
@@ -315,7 +337,7 @@ export function AgentPane(props: Props) {
         onClick={() => {follow.current = false; void props.loadOlder();}}>{props.loadingOlder ? '正在加载…' : '加载更早的消息'}</button>}
       {props.historyError && <p className="small error" role="alert">{props.historyError}</p>}
       {props.ancestors.map(run => <Turn workspaceId={props.workspaceId} key={run.id} run={run} now={props.now} open={props.open} pin={props.pin} onViewSource={props.onViewSource} onPickGeometry={props.onPickGeometry} onPickPlace={props.onPickPlace} onViewOutput={props.onViewOutput} />)}
-      {props.active && <Turn workspaceId={props.workspaceId} run={props.active} now={props.now} open={props.open} pin={props.pin} onViewSource={props.onViewSource} onPickGeometry={props.onPickGeometry} onPickPlace={props.onPickPlace} onViewOutput={props.onViewOutput} />}
+      {props.active && <Turn workspaceId={props.workspaceId} run={props.active} now={props.now} open={props.open} pin={props.pin} onViewSource={props.onViewSource} onPickGeometry={props.onPickGeometry} onPickPlace={props.onPickPlace} onViewOutput={props.onViewOutput} onFollowUp={props.onFollowUp} followUpDisabled={busy || props.pending} />}
       {!props.active && props.pending && <div className="turn-status"><i className="working" aria-hidden="true" />{copy.run.submitting}</div>}
       {!hasThread && !props.pending && <div className="thread-empty">
         <p>{copy.conversation.empty}</p>

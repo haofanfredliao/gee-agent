@@ -70,6 +70,7 @@ export interface TaskRun extends RunSummary {
   tables: Table[];
   layers: {kind: 'raster' | 'points'; title: string; url: string; legend: Record<string, string>; bounds: Bbox | null; focus?: boolean; visible?: boolean; metadata?: LayerInfo; replaces?: string | null}[];
   reply: string;
+  suggested_next_steps?: string[];
   error_code?: string | null;
   model_calls: number;
   total_tokens: number | null;
