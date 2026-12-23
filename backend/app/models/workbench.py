@@ -29,16 +29,24 @@ class RasterOutputRef(BaseModel):
         return None
 
 
+class SuggestionClick(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    source_run_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    text: str = Field(min_length=1, max_length=500)
+
+
 class WorkbenchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    message: str = Field(min_length=1, max_length=2400)
+    message: str = Field(min_length=1, max_length=8000)
     district: str | None = Field(default=None, min_length=1, max_length=80)
     product_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{24}$")
     parent_run_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     asset_ids: list[AssetId] | None = Field(default=None, max_length=10)
     viewport: tuple[float, float, float, float] | None = None
     selected_raster: RasterOutputRef | None = None
+    clicked_suggestion: SuggestionClick | None = None
 
 
 class TaskTable(BaseModel):
@@ -141,6 +149,8 @@ class WorkbenchRun(RunSummary):
     resolved_regions: list[Region] = Field(default_factory=list)
     event_request: EventSearchRequest | None = None
     reply: str = ""
+    suggested_next_steps: list[str] = Field(default_factory=list)
+    recent_gee_assets: list[str] = Field(default_factory=list)
     error_code: str | None = None
     model_calls: int = 0
     total_tokens: int | None = None
