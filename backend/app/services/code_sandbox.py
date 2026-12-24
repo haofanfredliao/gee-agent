@@ -545,9 +545,21 @@ def _asset_to_card_and_payload(
     elif item.ref == "run_raster" and item.run_id and item.output_id:
         raster = store.get_raster(item.run_id, item.output_id)
         if raster and raster.parts:
-            card.setdefault("bands", raster.bands)
-            card["return_type"] = "ee.Image"
-            payload = {"type": "run_raster", "image": raster.parts[0].image, "bands": raster.bands, "title": raster.title}
+            if raster.asset_type == "FeatureCollection" and raster.vector_collection:
+                card["kind"] = "vector"
+                card["return_type"] = "ee.FeatureCollection"
+                payload = {
+                    "type": "run_raster",
+                    "asset_type": "FeatureCollection",
+                    "vector_collection": raster.vector_collection,
+                    "image": raster.parts[0].image,
+                    "bands": [],
+                    "title": raster.title,
+                }
+            else:
+                card.setdefault("bands", raster.bands)
+                card["return_type"] = "ee.Image"
+                payload = {"type": "run_raster", "asset_type": "Image", "image": raster.parts[0].image, "bands": raster.bands, "title": raster.title}
     elif item.ref == "run_points" and item.run_id:
         points = store.get_points(item.run_id)
         if points:
@@ -609,16 +621,34 @@ def build_sandbox_assets(
             handle = f"prev_{art_id}"
             if handle in inputs:
                 continue
-            inputs[handle] = {"type": "run_raster", "image": raster.parts[0].image, "bands": raster.bands, "title": raster.title}
-            card = {
-                "asset_id": handle,
-                "title": title,
-                "kind": "raster",
-                "origin": "agent",
-                "source": "last_turn_output",
-                "return_type": "ee.Image",
-                "bands": raster.bands,
-            }
+            if raster.asset_type == "FeatureCollection" and raster.vector_collection:
+                inputs[handle] = {
+                    "type": "run_raster",
+                    "asset_type": "FeatureCollection",
+                    "vector_collection": raster.vector_collection,
+                    "image": raster.parts[0].image,
+                    "bands": [],
+                    "title": raster.title,
+                }
+                card = {
+                    "asset_id": handle,
+                    "title": title,
+                    "kind": "vector",
+                    "origin": "agent",
+                    "source": "last_turn_output",
+                    "return_type": "ee.FeatureCollection",
+                }
+            else:
+                inputs[handle] = {"type": "run_raster", "asset_type": "Image", "image": raster.parts[0].image, "bands": raster.bands, "title": raster.title}
+                card = {
+                    "asset_id": handle,
+                    "title": title,
+                    "kind": "raster",
+                    "origin": "agent",
+                    "source": "last_turn_output",
+                    "return_type": "ee.Image",
+                    "bands": raster.bands,
+                }
             if bounds is not None:
                 card["bounds"] = list(bounds)
             cards.append(card)
@@ -685,6 +715,7 @@ def _build_runner_source(
 import json
 from math import isfinite
 import os
+import re
 import runpy
 import threading
 from time import perf_counter
@@ -753,6 +784,8 @@ def load_asset(asset_id):
     if kind == "geojson_fc":
         return ee.FeatureCollection(spec["geojson"])
     if kind == "run_raster":
+        if spec.get("asset_type") == "FeatureCollection" and spec.get("vector_collection"):
+            return ee.FeatureCollection(ee.deserializer.decode(spec["vector_collection"]))
         return ee.Image(ee.deserializer.decode(spec["image"]))
     if kind == "table":
         return {{"title": spec.get("title"), "headers": list(spec.get("headers") or []), "rows": list(spec.get("rows") or [])}}
@@ -826,17 +859,138 @@ def _safe_bounds(target, timeout_sec=_BOUNDS_TIMEOUT):
         _LAST_VALID_BOUNDS = box["bounds"]
     return box["bounds"]
 
+def _safe_band_names(image, timeout_sec=5.0):
+    box = {{"bands": None}}
+    def _worker():
+        try:
+            names = image.bandNames().getInfo()
+            if isinstance(names, list):
+                box["bands"] = [str(b) for b in names if str(b).strip()]
+        except Exception:
+            pass
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout_sec)
+    return box["bands"] or []
+
+def _is_color_value(val):
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    if not s:
+        return False
+    if re.fullmatch(r"#?(?:[0-9a-fA-F]{{3}}|[0-9a-fA-F]{{4}}|[0-9a-fA-F]{{6}}|[0-9a-fA-F]{{8}})", s):
+        return True
+    if re.fullmatch(r"(?:rgba?|hsla?)\\([^)]+\\)", s, re.IGNORECASE):
+        return True
+    return s.lower() in {{
+        "red", "green", "blue", "yellow", "orange", "purple", "cyan", "magenta",
+        "white", "black", "gray", "grey", "brown", "pink", "teal", "navy",
+        "lime", "olive", "maroon", "aqua", "silver", "gold", "coral", "crimson",
+        "indigo", "violet", "turquoise", "tan", "beige", "khaki", "salmon",
+    }}
+
+def _normalize_color(val):
+    s = str(val).strip()
+    if re.fullmatch(r"(?:[0-9a-fA-F]{{3}}|[0-9a-fA-F]{{4}}|[0-9a-fA-F]{{6}}|[0-9a-fA-F]{{8}})", s):
+        return "#" + s
+    return s
+
+def _clean_legend(raw_legend):
+    if not isinstance(raw_legend, dict):
+        return {{}}
+    source = raw_legend
+    for nested_key in ("items", "entries", "classes", "legend"):
+        if isinstance(raw_legend.get(nested_key), dict):
+            source = raw_legend[nested_key]
+            break
+    cleaned = {{}}
+    for k, v in source.items():
+        key_str = str(k).strip()
+        if not key_str or key_str.lower() in ("title", "unit", "label", "name", "type", "items", "entries"):
+            continue
+        if _is_color_value(v):
+            cleaned[key_str] = _normalize_color(v)
+    return cleaned
+
+def _extract_class_metadata(vis):
+    values = vis.get("class_values") or vis.get("values")
+    names = vis.get("class_names") or vis.get("names")
+    palette = vis.get("class_palette") or vis.get("palette")
+    if isinstance(values, list) and values and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+        meta = []
+        for idx, val in enumerate(values):
+            int_val = int(val)
+            label = str(names[idx]).strip() if isinstance(names, list) and idx < len(names) and str(names[idx]).strip() else str(int_val)
+            color = _normalize_color(palette[idx]) if isinstance(palette, list) and idx < len(palette) and _is_color_value(palette[idx]) else ""
+            meta.append({{"value": int_val, "label": label, "color": color}})
+        return meta
+    return []
+
+def _classify_geom_names(names):
+    canonical = set()
+    for raw in names:
+        t = str(raw or "").strip()
+        if t in ("Point", "MultiPoint"):
+            canonical.add("point")
+        elif t in ("LineString", "MultiLineString", "LinearRing"):
+            canonical.add("line")
+        elif t in ("Polygon", "MultiPolygon"):
+            canonical.add("polygon")
+        elif t == "GeometryCollection":
+            canonical.add("mixed")
+    if not canonical:
+        return "mixed"
+    if len(canonical) == 1:
+        return next(iter(canonical))
+    return "mixed"
+
+def _safe_vector_geom_type(fc, timeout_sec=4.0):
+    box = {{"geom_type": None}}
+    def _worker():
+        try:
+            hist = fc.limit(50).map(lambda f: ee.Feature(None, {{"_gt": f.geometry().type()}})).aggregate_histogram("_gt").getInfo()
+            if isinstance(hist, dict) and hist:
+                box["geom_type"] = _classify_geom_names(hist.keys())
+        except Exception:
+            pass
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout_sec)
+    return box["geom_type"] or "mixed"
+
+def _parse_hex_rgba(raw_hex, default_hex="#169cad", default_opacity=0.16):
+    s = str(raw_hex or "").strip().lstrip("#")
+    if len(s) == 8 and re.fullmatch(r"[0-9a-fA-F]{{8}}", s):
+        return "#" + s[:6], round(int(s[6:], 16) / 255.0, 2)
+    if len(s) == 6 and re.fullmatch(r"[0-9a-fA-F]{{6}}", s):
+        return "#" + s, default_opacity
+    return default_hex, default_opacity
+
 def emit_layer(title, ee_obj, vis_params=None, region=None, focus=True, legend=None):
     try:
         if len(_SANDBOX_DATA["layers"]) >= _MAX_LAYERS:
             _SANDBOX_DATA["warnings"].append(f"emit_layer({{title!r}}) skipped: exceeded max {{_MAX_LAYERS}} layers.")
             return
         vis = dict(vis_params) if isinstance(vis_params, dict) else {{}}
+        vector_collection = None
+        vector_style = None
+        vector_geom_type = None
+        class_metadata = []
         if isinstance(ee_obj, ee.Image):
             image = ee_obj
-            visualization = vis
+            class_metadata = _extract_class_metadata(vis)
+            visualization = {{k: v for k, v in vis.items() if k not in ("class_values", "class_names", "class_palette")}}
             raw_bands = visualization.get("bands")
-            bands = [str(b) for b in raw_bands] if isinstance(raw_bands, list) and raw_bands else ["band"]
+            if isinstance(raw_bands, str) and raw_bands.strip():
+                bands = [raw_bands.strip()]
+                visualization["bands"] = bands
+            elif isinstance(raw_bands, list) and raw_bands:
+                bands = [str(b) for b in raw_bands if str(b).strip()]
+            else:
+                bands = _safe_band_names(ee_obj)
+            asset_type = "Image"
+            layer_kind = "raster_multiband" if len(bands) >= 3 else "raster_singleband"
         elif isinstance(ee_obj, (ee.FeatureCollection, ee.Feature, ee.Geometry)):
             if isinstance(ee_obj, ee.Geometry):
                 fc = ee.FeatureCollection([ee.Feature(ee_obj)])
@@ -850,8 +1004,24 @@ def emit_layer(title, ee_obj, vis_params=None, region=None, focus=True, legend=N
             style_args.setdefault("fillColor", "169cad28")
             style_args.setdefault("width", 2)
             image = fc.style(**style_args)
+            try:
+                vector_collection = ee.serializer.encode(fc)
+            except Exception:
+                vector_collection = None
+            vector_geom_type = _safe_vector_geom_type(fc)
+            stroke_hex, _ = _parse_hex_rgba(style_args.get("color"), "#169cad", 1.0)
+            fill_hex, fill_opacity = _parse_hex_rgba(style_args.get("fillColor"), stroke_hex, 0.16)
+            vector_style = {{
+                "color": stroke_hex,
+                "width": float(style_args.get("width", 2)),
+                "fillColor": fill_hex,
+                "fillOpacity": fill_opacity,
+                "pointSize": float(style_args.get("pointSize", 4)),
+            }}
             visualization = {{}}
-            bands = ["vis-red", "vis-green", "vis-blue"]
+            bands = []
+            asset_type = "FeatureCollection"
+            layer_kind = "vector"
         else:
             raise TypeError(f"Unsupported ee_obj type {{type(ee_obj).__name__}}; expected Image, FeatureCollection, Feature, or Geometry.")
 
@@ -865,7 +1035,9 @@ def emit_layer(title, ee_obj, vis_params=None, region=None, focus=True, legend=N
             bounds = _LAST_VALID_BOUNDS
         else:
             bounds = _safe_bounds(ee_obj)
-        clean_legend = {{str(k): str(v) for k, v in legend.items()}} if isinstance(legend, dict) else {{}}
+        clean_legend = _clean_legend(legend)
+        if not clean_legend and class_metadata:
+            clean_legend = {{item["label"]: item["color"] for item in class_metadata if item.get("color")}}
         _SANDBOX_DATA["layers"].append({{
             "title": str(title),
             "image": encoded_image,
@@ -875,6 +1047,12 @@ def emit_layer(title, ee_obj, vis_params=None, region=None, focus=True, legend=N
             "bounds": bounds,
             "focus": bool(focus) and bounds is not None,
             "legend": clean_legend,
+            "asset_type": asset_type,
+            "layer_kind": layer_kind,
+            "vector_collection": vector_collection,
+            "vector_style": vector_style,
+            "vector_geom_type": vector_geom_type,
+            "class_metadata": class_metadata,
         }})
     except Exception as exc:
         _SANDBOX_DATA["warnings"].append(f"emit_layer({{title!r}}) skipped: {{type(exc).__name__}}: {{exc}}")
@@ -978,16 +1156,58 @@ def run_ee_subprocess(
             )
 
 
+_CSS_NAMED_COLORS = {
+    "red", "green", "blue", "yellow", "orange", "purple", "cyan", "magenta",
+    "white", "black", "gray", "grey", "brown", "pink", "teal", "navy",
+    "lime", "olive", "maroon", "aqua", "silver", "gold", "coral", "crimson",
+    "indigo", "violet", "turquoise", "tan", "beige", "khaki", "salmon",
+}
+_HEX_COLOR_RE = re.compile(r"^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_FUNC_COLOR_RE = re.compile(r"^(?:rgba?|hsla?)\([^)]+\)$", re.IGNORECASE)
+_LEGEND_META_KEYS = {"title", "unit", "label", "name", "type", "items", "entries"}
+
+
+def sanitize_legend(raw_legend: Any) -> dict[str, str]:
+    """Filters out malformed or metadata-only legend keys (e.g. literal `title`) and normalizes colors."""
+    if not isinstance(raw_legend, dict):
+        return {}
+    source: dict[str, Any] = raw_legend
+    for nested_key in ("items", "entries", "classes", "legend"):
+        if isinstance(raw_legend.get(nested_key), dict):
+            source = raw_legend[nested_key]
+            break
+    cleaned: dict[str, str] = {}
+    for k, v in source.items():
+        key = str(k).strip()
+        if not key or key.lower() in _LEGEND_META_KEYS or not isinstance(v, str):
+            continue
+        val = v.strip()
+        if not val:
+            continue
+        if _HEX_COLOR_RE.fullmatch(val):
+            cleaned[key] = val if val.startswith("#") else f"#{val}"
+        elif _FUNC_COLOR_RE.fullmatch(val) or val.lower() in _CSS_NAMED_COLORS:
+            cleaned[key] = val
+    return cleaned
+
+
 def _derive_legend(explicit_legend: dict[str, str], visualization: dict[str, Any], bands: list[str]) -> dict[str, str]:
-    if explicit_legend:
-        return explicit_legend
+    clean = sanitize_legend(explicit_legend)
+    if clean:
+        return clean
     palette = visualization.get("palette")
     if isinstance(palette, list) and len(palette) >= 2 and len(bands) <= 1:
         raw_min, raw_max = visualization.get("min"), visualization.get("max")
         low = raw_min[0] if isinstance(raw_min, list) and raw_min else raw_min
         high = raw_max[0] if isinstance(raw_max, list) and raw_max else raw_max
         if isinstance(low, (int, float)) and isinstance(high, (int, float)):
-            return {f"{low + (high - low) * i / (len(palette) - 1):.6g}": str(color) for i, color in enumerate(palette)}
+            result: dict[str, str] = {}
+            for i, color in enumerate(palette):
+                c = str(color).strip()
+                if _HEX_COLOR_RE.fullmatch(c) and not c.startswith("#"):
+                    c = f"#{c}"
+                result[f"{low + (high - low) * i / (len(palette) - 1):.6g}"] = c
+            return result
     return {}
 
 
@@ -1003,15 +1223,32 @@ def _publish_sandbox_layers(ctx: RunContext, layers: list[dict[str, Any]]) -> li
                 continue
             artifact_id = f"sandbox_layer_{index}"
             title = str(raw.get("title") or f"沙箱图层 {index}")
-            bands = [str(b) for b in (raw.get("bands") or ["band"])]
+            asset_type = "FeatureCollection" if raw.get("asset_type") == "FeatureCollection" else "Image"
+            raw_bands = raw.get("bands")
+            if asset_type == "FeatureCollection":
+                bands: list[str] = []
+                layer_kind: Literal["raster_singleband", "raster_multiband", "vector"] = "vector"
+            else:
+                bands = [str(b) for b in raw_bands if str(b).strip()] if isinstance(raw_bands, list) else []
+                raw_lk = raw.get("layer_kind")
+                if raw_lk in {"raster_singleband", "raster_multiband", "vector"}:
+                    layer_kind = raw_lk
+                else:
+                    layer_kind = "raster_multiband" if len(bands) >= 3 else "raster_singleband"
             vis = dict(raw.get("visualization")) if isinstance(raw.get("visualization"), dict) else {}
+            vector_collection = raw.get("vector_collection") if isinstance(raw.get("vector_collection"), dict) else None
+            vector_style = raw.get("vector_style") if isinstance(raw.get("vector_style"), dict) else None
+            raw_vgt = raw.get("vector_geom_type")
+            vector_geom_type = raw_vgt if raw_vgt in {"point", "line", "polygon", "mixed"} else ("mixed" if asset_type == "FeatureCollection" else None)
+            class_metadata = [item for item in (raw.get("class_metadata") or []) if isinstance(item, dict) and "value" in item]
+            classes = [int(item["value"]) for item in class_metadata if isinstance(item.get("value"), (int, float))]
             raw_bounds = raw.get("bounds")
             bounds: tuple[float, float, float, float] | None = None
             if isinstance(raw_bounds, list) and len(raw_bounds) == 4:
                 bounds = tuple(float(v) for v in raw_bounds)  # type: ignore[assignment]
             focus = bool(raw.get("focus")) and bounds is not None
-            explicit_legend = {str(k): str(v) for k, v in raw.get("legend", {}).items()} if isinstance(raw.get("legend"), dict) else {}
-            legend = _derive_legend(explicit_legend, vis, bands)
+            explicit_legend = sanitize_legend(raw.get("legend"))
+            legend = _derive_legend(explicit_legend, vis, bands) if asset_type == "Image" else explicit_legend
 
             artifact = RasterArtifact(
                 id=artifact_id,
@@ -1022,6 +1259,12 @@ def _publish_sandbox_layers(ctx: RunContext, layers: list[dict[str, Any]]) -> li
                 parts=[RasterPartRecord(label="sandbox", image=image_dict)],
                 projection=proj_dict,
                 visualization=vis,
+                classes=classes,
+                class_metadata=class_metadata,
+                asset_type=asset_type,
+                vector_geom_type=vector_geom_type,
+                vector_collection=vector_collection,
+                vector_style=vector_style,
             )
             ctx.store.save_raster(ctx.run.id, artifact)
             route = f"/api/workbench/runs/{ctx.run.id}/rasters/{artifact_id}"
@@ -1030,12 +1273,22 @@ def _publish_sandbox_layers(ctx: RunContext, layers: list[dict[str, Any]]) -> li
                 "bands": bands,
                 "periods": ["sandbox"],
                 "visualization": vis,
+                "layer_kind": layer_kind,
+                "asset_type": asset_type,
             }
+            if classes:
+                metadata["categorical"] = True
+            if vector_style:
+                metadata["vector_style"] = vector_style
+            if vector_geom_type:
+                metadata["vector_geom_type"] = vector_geom_type
             if bounds is not None:
                 metadata["bounds"] = bounds
             ctx.run.layers.append(
                 TaskLayer(
                     kind="raster",
+                    layer_kind=layer_kind,
+                    asset_type=asset_type,
                     title=title,
                     url=route,
                     legend=legend,

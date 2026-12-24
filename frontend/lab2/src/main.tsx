@@ -87,6 +87,21 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
   const [assetWidth, setAssetWidth] = useState<number>();
   const [agentWidth, setAgentWidth] = useState<number>();
   const [layoutRevision, setLayoutRevision] = useState(0);
+  const [mapDropActive, setMapDropActive] = useState(false);
+  const mapDragDepth = useRef(0);
+
+  useEffect(() => {
+    const clearDrag = () => {
+      mapDragDepth.current = 0;
+      setMapDropActive(false);
+    };
+    window.addEventListener('dragend', clearDrag);
+    window.addEventListener('drop', clearDrag);
+    return () => {
+      window.removeEventListener('dragend', clearDrag);
+      window.removeEventListener('drop', clearDrag);
+    };
+  }, []);
   const endResize = () => setLayoutRevision(value => value + 1);
   const [focus, setFocus] = useState<{bounds: Bbox; timestamp: number} | null>(null);
   const [draft, setDraft] = useState<GeometryInput | null>(null);
@@ -322,21 +337,28 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
           let entry: MapLayer;
           if (layer.kind === 'points') {
             const geojson = await api<GeoJSON.FeatureCollection>(layer.url, undefined, request.signal);
-            entry = {id, title: layer.title, visible, geojson, bounds: geoJsonBounds(geojson)};
+            entry = {id, title: layer.title, visible, layerKind: 'vector', assetType: 'FeatureCollection',
+              sourceAssetId: layer.source_asset_id, geojson, bounds: geoJsonBounds(geojson)};
             if (run.sample_run_id) {
               void api<Asset>(`${workspace}/assets`, {ref: 'run_points', run_id: run.sample_run_id, save: false},
-                request.signal).then(asset => setLayers(old => old.map(item => item.id === id ? {...item, asset} : item)))
+                request.signal).then(asset => setLayers(old => old.map(item => item.id === id ? {...item, asset, sourceAssetId: asset.id} : item)))
                 .catch(() => undefined);
             }
           } else {
             const data = await api<LayerTile>(layer.url, undefined, request.signal);
-            entry = {id, title: layer.title, visible, tile: url(data.tile_url), styleUrl: data.style_url,
-              display: data.display, bounds: layer.bounds, legend: layer.legend, metadata: layer.metadata};
+            const resolvedKind = layer.layer_kind ?? data.layer_kind ?? layer.metadata?.layer_kind;
+            const resolvedAssetType = layer.asset_type ?? data.asset_type ?? layer.metadata?.asset_type;
+            const resolvedGeomType = data.vector_geom_type ?? layer.metadata?.vector_geom_type;
+            entry = {id, title: layer.title, visible, layerKind: resolvedKind ?? undefined,
+              sourceAssetId: layer.source_asset_id, assetType: resolvedAssetType ?? undefined,
+              tile: url(data.tile_url), styleUrl: data.style_url,
+              display: data.display, bounds: layer.bounds, legend: layer.legend,
+              metadata: resolvedGeomType ? {...layer.metadata, vector_geom_type: resolvedGeomType} : layer.metadata};
             const ref: NewAsset = layer.url.includes('/rasters/')
               ? {ref: 'run_raster', run_id: run.id, output_id: layer.url.split('/').at(-1), save: false}
               : {ref: 'legacy_evi', output_id: run.product_id ?? undefined, save: false};
             void api<Asset>(`${workspace}/assets`, ref, request.signal)
-              .then(asset => setLayers(old => old.map(item => item.id === id ? {...item, asset} : item))).catch(() => undefined);
+              .then(asset => setLayers(old => old.map(item => item.id === id ? {...item, asset, sourceAssetId: asset.id} : item))).catch(() => undefined);
           }
           if (request.signal.aborted) return;
           pending.delete(id);
@@ -497,11 +519,18 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
 
   async function loadAssetLayer(asset: AssetDetail, signal?: AbortSignal): Promise<MapLayer> {
     const value = asset.layer_url ? await api<LayerTile>(asset.layer_url, undefined, signal) : undefined;
-    return {id: asset.id, title: asset.title, visible: true, asset, tile: value?.tile_url ? url(value.tile_url) : undefined,
+    const isVector = asset.kind === 'vector' || asset.kind === 'points' || asset.kind === 'region' || value?.layer_kind === 'vector';
+    const layerKind = value?.layer_kind ?? (isVector ? 'vector' : ((asset.bands?.length ?? 0) >= 3 ? 'raster_multiband' : 'raster_singleband'));
+    const assetType = value?.asset_type ?? (isVector ? 'FeatureCollection' : asset.kind === 'collection' ? 'ImageCollection' : 'Image');
+    const vectorGeomType = value?.vector_geom_type ?? asset.vector_geom_type;
+    return {id: asset.id, title: asset.title, visible: true, layerKind, sourceAssetId: asset.id, assetType,
+      asset, tile: value?.tile_url ? url(value.tile_url) : undefined,
       styleUrl: value?.style_url, display: value?.display, geojson: asset.geojson, geometry: asset.geometry ?? undefined,
       bounds: asset.bounds ?? (asset.geojson ? geoJsonBounds(asset.geojson) :
         asset.geometry ? geometryBounds([asset.geometry]) : undefined),
-      metadata: value?.style_url ? {dataset: asset.gee_id ?? asset.title, bands: asset.bands?.slice(0, 1), periods: asset.periods} : undefined};
+      metadata: value?.style_url ? {dataset: asset.gee_id ?? asset.title, bands: isVector ? [] : asset.bands,
+        periods: asset.periods, layer_kind: layerKind, asset_type: assetType,
+        ...(vectorGeomType ? {vector_geom_type: vectorGeomType} : {})} : undefined};
   }
 
   function saveLayerPreference(id: string, visible?: boolean) {
@@ -743,8 +772,14 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
     submitting.current = true;
     setAgentError('');
     setSending(true);
+    const snapshotMessage = message;
+    const snapshotRefs = refs;
+    const isComposerSubmit = !clickedSuggestion;
+    // Immediately clear composer chips (and message when sent from composer) upon entering sending/queued state.
+    if (isComposerSubmit) setMessage('');
+    if (snapshotRefs.length) setRefs([]);
     try {
-      const frozen = await Promise.all(refs.map(materialize));
+      const frozen = await Promise.all(snapshotRefs.map(materialize));
       const selectedLayer = layers.find(layer => layer.id === activeLayer);
       const result = selectedLayer?.id.match(/^result:\/api\/workbench\/runs\/([a-f0-9]{32})\/rasters\/([A-Za-z][A-Za-z0-9_]{0,23})$/);
       const asset = selectedLayer?.asset;
@@ -762,9 +797,71 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
       try {localStorage.removeItem(chatDraftKey(runId));}
       catch { /* Submission succeeds even when the browser cannot update its draft. */ }
       setRunId(next.id);
-      setMessage('');
-    } catch (e) {setAgentError(getError(e));}
+    } catch (e) {
+      // Roll back text and reference chips only if the request failed before being accepted.
+      if (isComposerSubmit) setMessage(snapshotMessage);
+      if (snapshotRefs.length) setRefs(snapshotRefs);
+      setAgentError(getError(e));
+    }
     finally {submitting.current = false; setSending(false);}
+  }
+
+  function moveLayerOrder(id: string, action: 'up' | 'down' | 'top' | 'bottom') {
+    setLayers(old => {
+      const idx = old.findIndex(item => item.id === id);
+      if (idx < 0) return old;
+      const next = [...old];
+      const [moved] = next.splice(idx, 1);
+      // Remember: last index in `layers` renders on TOP (highest zIndex) and appears FIRST in reversed UI list.
+      if (action === 'top') next.push(moved);
+      else if (action === 'bottom') next.unshift(moved);
+      else if (action === 'up') next.splice(Math.min(next.length, idx + 1), 0, moved);
+      else next.splice(Math.max(0, idx - 1), 0, moved);
+      return next;
+    });
+  }
+
+  function reorderLayers(draggedId: string, targetId: string, position: 'before' | 'after') {
+    if (draggedId === targetId) return;
+    setLayers(old => {
+      // UI renders `old` in reverse order, so visual `before` = higher zIndex = after target in `old`.
+      const next = old.filter(item => item.id !== draggedId);
+      const dragged = old.find(item => item.id === draggedId);
+      if (!dragged) return old;
+      const targetIdx = next.findIndex(item => item.id === targetId);
+      if (targetIdx < 0) return old;
+      const insertIdx = position === 'before' ? targetIdx + 1 : targetIdx;
+      next.splice(insertIdx, 0, dragged);
+      return next;
+    });
+  }
+
+  function handleDropAttach(payload: {kind: 'layer' | 'workspace-asset' | 'remote-asset'; layerId?: string; assetId?: string; geeId?: string}) {
+    if (payload.kind === 'layer' && payload.layerId) {
+      const layer = layers.find(item => item.id === payload.layerId);
+      if (layer?.asset) attach(layer.asset);
+      else if (layer) toast('该图层暂不支持直接引用。');
+    } else if (payload.kind === 'workspace-asset' && payload.assetId) {
+      const asset = assets.find(item => item.id === payload.assetId);
+      if (asset) attach(asset);
+    } else if (payload.kind === 'remote-asset' && payload.geeId) {
+      void saveAsset({ref: 'gee', gee_id: payload.geeId, save: false}).then(attach).catch(e => toast(getError(e)));
+    }
+  }
+
+  function handleDropToMap(payload: {kind: 'layer' | 'workspace-asset' | 'remote-asset'; assetId?: string; geeId?: string}) {
+    if (payload.kind === 'workspace-asset' && payload.assetId) {
+      const existing = layers.find(l => l.id === payload.assetId || l.asset?.id === payload.assetId);
+      if (existing) locateLayer(existing);
+      else void api<AssetDetail>(assetUrl(payload.assetId)).then(addLayer).catch(e => toast(getError(e)));
+    } else if (payload.kind === 'remote-asset' && payload.geeId) {
+      const existing = layers.find(l => l.asset?.gee_id === payload.geeId);
+      if (existing) locateLayer(existing);
+      else void saveAsset({ref: 'gee', gee_id: payload.geeId, save: false})
+        .then(asset => api<AssetDetail>(assetUrl(asset.id)))
+        .then(addLayer)
+        .catch(e => toast(getError(e)));
+    }
   }
 
   function send(event: FormEvent) {
@@ -809,7 +906,49 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
     </header>
 
     <div className={`workspace ${assetOpen ? 'with-assets' : ''} ${agentOpen ? 'with-agent' : ''}`}
-      style={{'--asset-width': assetWidth && `${assetWidth}px`, '--agent-width': agentWidth && `${agentWidth}px`} as CSSProperties}>
+      style={{'--asset-width': assetWidth && `${assetWidth}px`, '--agent-width': agentWidth && `${agentWidth}px`} as CSSProperties}
+      onDragEnter={event => {
+        if (!event.dataTransfer.types.includes('application/x-nadir-asset')) return;
+        const targetEl = event.target as HTMLElement | null;
+        if (targetEl?.closest('.agent-pane')) return;
+        if (targetEl?.closest('.asset-pane') && assetSection !== 'layers') return;
+        event.preventDefault();
+        mapDragDepth.current += 1;
+        setMapDropActive(true);
+      }}
+      onDragOver={event => {
+        if (!event.dataTransfer.types.includes('application/x-nadir-asset')) return;
+        const targetEl = event.target as HTMLElement | null;
+        if (targetEl?.closest('.agent-pane')) return;
+        if (targetEl?.closest('.asset-pane') && assetSection !== 'layers') return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'copy';
+      }}
+      onDragLeave={() => {
+        if (!mapDropActive) return;
+        mapDragDepth.current = Math.max(0, mapDragDepth.current - 1);
+        if (mapDragDepth.current === 0) setMapDropActive(false);
+      }}
+      onDrop={event => {
+        mapDragDepth.current = 0;
+        setMapDropActive(false);
+        const targetEl = event.target as HTMLElement | null;
+        if (targetEl?.closest('.agent-pane')) return;
+        const raw = event.dataTransfer.getData('application/x-nadir-asset');
+        if (!raw) return;
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && (parsed.kind === 'workspace-asset' || parsed.kind === 'remote-asset')) {
+            event.preventDefault();
+            handleDropToMap(parsed);
+          }
+        } catch { /* ignore */ }
+      }}>
+      {mapDropActive && (
+        <div className="map-drop-overlay" aria-live="polite">
+          <span>释放以添加到地图</span>
+        </div>
+      )}
       <WorkspaceMap base={actualBase} cartoBasemapUrl={info?.carto_basemap_url} layers={mapLayers}
         mode={mode} draft={draft} focus={focus} drawings={drawings} drawingTarget={drawingTarget} selectedFeature={selectedFeature}
         layoutRevision={layoutRevision} activeLayer={activeLayer}
@@ -827,10 +966,19 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
         onRenameFeature={renameFeature} onWidth={setAssetWidth} onResize={endResize}
         loading={reading} onSelect={preview} onRemote={preview} onClosePreview={closePreview}
         onRemoteAttach={id => void saveAsset({ref: 'gee', gee_id: id, save: false}).then(attach).catch(e => toast(getError(e)))}
+        onRemoteSave={id => void saveAsset({ref: 'gee', gee_id: id, save: true}).then(asset => toast(`已加入工作区：${asset.title}`)).catch(e => toast(getError(e)))}
+        onRemoteAddLayer={id => void saveAsset({ref: 'gee', gee_id: id, save: false})
+          .then(asset => api<AssetDetail>(assetUrl(asset.id)))
+          .then(detail => addLayer(detail))
+          .catch(e => toast(getError(e)))}
         onAddLayer={addLayer} onFocus={locate} onTable={openTable}
         onAttach={attach} onEdit={editAsset} onLayer={setActiveLayer} onLocateLayer={locateLayer}
         onLocateDrawing={layer => focusBounds(geometryBounds(layer.features.map(item => item.geometry)))}
         onLayerPreparation={(layer, failed) => reportLayer(layer.id, preparation(layer.title, failed ? 'failed' : undefined))}
+        onLayerOpacity={(id, opacity) => setLayers(old => old.map(item => item.id === id ? {...item, opacity} : item))}
+        onMoveLayer={moveLayerOrder}
+        onReorderLayer={reorderLayers}
+        onDropAssetToMap={handleDropToMap}
         onLayerStyle={(id, response) => {
           const tile = url(response.tile_url);
           const original = layers.find(item => item.id === id);
@@ -900,7 +1048,7 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
         </div>
       </div>}
       {agentOpen && <AgentPane workspaceId={id} active={current} activeSummary={history.find(item => item.id === runId)}
-        runId={runId} ancestors={ancestors} refs={refs} openingLocked={sending}
+        runId={runId} ancestors={ancestors} refs={refs} savedAssets={assets} openingLocked={sending}
         hasOlder={hasOlder} loadingOlder={loadingOlder} loadOlder={loadOlderTurns} historyError={historyError}
         pending={sending || working && !current} message={message} now={now} error={agentError} onMessage={setMessage} send={send} onFollowUp={text => void submitMessage(text, runId ? {source_run_id: runId, text} : undefined)}
         options={[...choices.values()]} onReference={attachReference} onViewReference={viewReference}
@@ -914,6 +1062,7 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
         readConversations={(before, signal) => api<ConversationPage>(
           `${workspace}/conversations${before ? `?before=${encodeURIComponent(before)}` : ''}`, undefined, signal)}
         deleteThread={deleteThread}
+        onDropAttach={handleDropAttach}
         onWidth={setAgentWidth} onResize={endResize} openThread={openThread} close={() => setAgentOpen(false)} />}
       {figure && <Figure workspaceId={id} key={`${figure.runId}:${figure.table.id}:${figure.title ?? ''}`} view={figure} close={() => setFigure(null)}
         save={(chart, title) => saveAsset({ref: 'chart', run_id: figure.runId, output_id: figure.table.id, title, chart}).then(() => {})} />}

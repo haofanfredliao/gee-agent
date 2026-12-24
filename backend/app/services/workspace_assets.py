@@ -61,6 +61,10 @@ def gee_read(operation):
             raise WorkflowError("gee_quota", "Earth Engine 请求达到限制，请稍后重试。", 429) from exc
         if "memory limit" in str(exc).lower():
             raise WorkflowError("gee_memory_limit", "Earth Engine 计算超出内存限制，请先缩小范围或筛选后再试。", 502) from exc
+        raw_msg = " ".join(str(exc).splitlines()).strip()
+        if raw_msg:
+            concise = raw_msg if len(raw_msg) <= 180 else raw_msg[:177] + "..."
+            raise WorkflowError("gee_read_failed", f"Earth Engine 处理失败：{concise}", 502) from exc
         raise WorkflowError("gee_read_failed", "Earth Engine 未能读取该数据，请检查连接或资产。", 502) from exc
 
 
@@ -234,8 +238,26 @@ def asset_add(store, args: NewAsset) -> AssetRecord:
         raster = store.get_raster(args.run_id, args.output_id)
         if not raster:
             raise WorkflowError("raster_not_found", "找不到这个输出影像。", 404)
-        kind, title = "raster", title or raster.title
-        metadata = {"bands": raster.bands, "periods": [part.label for part in raster.parts], "dataset": raster.dataset}
+        if raster.asset_type == "FeatureCollection":
+            kind, title = "vector", title or raster.title
+            metadata = {
+                "asset_type": "FeatureCollection",
+                "layer_kind": "vector",
+                "dataset": raster.dataset,
+            }
+            if raster.vector_geom_type:
+                metadata["vector_geom_type"] = raster.vector_geom_type
+            if raster.vector_style:
+                metadata["vector_style"] = raster.vector_style
+        else:
+            kind, title = "raster", title or raster.title
+            metadata = {
+                "bands": raster.bands,
+                "periods": [part.label for part in raster.parts],
+                "dataset": raster.dataset,
+                "asset_type": "Image",
+                "layer_kind": "raster_multiband" if len(raster.bands) >= 3 else "raster_singleband",
+            }
     elif args.ref == "run_points" and args.run_id:
         points = store.get_points(args.run_id)
         if not points:
@@ -385,11 +407,40 @@ def describe_asset(store, asset_id: str, map_only: bool = False) -> dict:
         details["layer_url"] = f"/api/workbench/assets/{asset.id}/layer"
     elif asset.kind == "vector":
         def read_vector():
-            collection = ee.FeatureCollection(asset.gee_id)
+            if asset.ref == "run_raster" and asset.run_id and asset.output_id:
+                raster = store.get_raster(asset.run_id, asset.output_id)
+                if not raster or not raster.vector_collection:
+                    return {"bounds": None, "fields": [], "feature_count": 0}
+                collection = ee.FeatureCollection(ee.deserializer.decode(raster.vector_collection))
+            else:
+                collection = ee.FeatureCollection(asset.gee_id)
             first = collection.limit(1).getInfo()["features"]
             if not first:
-                return {"bounds": None, "fields": [], "feature_count": 0}
+                return {"bounds": None, "fields": [], "feature_count": 0, "vector_geom_type": "mixed"}
             feature_count = collection.size().getInfo()
+            geom_type = "mixed"
+            try:
+                hist = collection.limit(50).map(lambda f: ee.Feature(None, {"_gt": f.geometry().type()})).aggregate_histogram("_gt").getInfo()
+                if isinstance(hist, dict) and hist:
+                    canonical = set()
+                    for g in hist.keys():
+                        if g in ("Point", "MultiPoint"):
+                            canonical.add("point")
+                        elif g in ("LineString", "MultiLineString", "LinearRing"):
+                            canonical.add("line")
+                        elif g in ("Polygon", "MultiPolygon"):
+                            canonical.add("polygon")
+                        elif g == "GeometryCollection":
+                            canonical.add("mixed")
+                    geom_type = next(iter(canonical)) if len(canonical) == 1 else "mixed"
+            except Exception:
+                first_gt = (first[0].get("geometry") or {}).get("type", "")
+                if first_gt in ("Point", "MultiPoint"):
+                    geom_type = "point"
+                elif first_gt in ("LineString", "MultiLineString"):
+                    geom_type = "line"
+                elif first_gt in ("Polygon", "MultiPolygon"):
+                    geom_type = "polygon"
             bounds = None
             if isinstance(feature_count, int) and feature_count <= 20_000:
                 try:
@@ -397,10 +448,10 @@ def describe_asset(store, asset_id: str, map_only: bool = False) -> dict:
                 except ee.EEException:
                     bounds = None
             return {"bounds": bounds, "fields": list(first[0]["properties"]),
-                    "feature_count": feature_count}
+                    "feature_count": feature_count, "vector_geom_type": geom_type}
         details.update(_previews.read((store.path, current_project(), asset_id), lambda: gee_read(read_vector)))
         details["layer_url"] = f"/api/workbench/assets/{asset.id}/layer"
-    preview_metadata = {key: details[key] for key in ("bands", "fields", "scale", "crs", "periods", "bounds") if key in details}
+    preview_metadata = {key: details[key] for key in ("bands", "fields", "scale", "crs", "periods", "bounds", "vector_geom_type") if key in details}
     if preview_metadata and any(asset.metadata.get(key) != value for key, value in preview_metadata.items()):
         with closing(store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -416,6 +467,24 @@ def _tile_fetcher(store, asset_id: str):
     asset = asset_get(store, asset_id)
     def read():
         if asset.kind == "vector":
+            if asset.ref == "run_raster" and asset.run_id and asset.output_id:
+                raster = store.get_raster(asset.run_id, asset.output_id)
+                if raster and raster.vector_collection:
+                    fc = ee.FeatureCollection(ee.deserializer.decode(raster.vector_collection))
+                    vs = raster.vector_style or {}
+                    color = str(vs.get("color", "#169cad")).lstrip("#")
+                    fill_hex = str(vs.get("fillColor", "#169cad")).lstrip("#")
+                    fill_op = float(vs.get("fillOpacity", 0.16))
+                    alpha = f"{max(0, min(255, round(fill_op * 255))):02x}"
+                    image = fc.style(
+                        color=color,
+                        fillColor=f"{fill_hex}{alpha}" if fill_op > 0 else "00000000",
+                        width=float(vs.get("width", 2)),
+                        pointSize=float(vs.get("pointSize", 4)),
+                    )
+                    return image.getMapId()["tile_fetcher"]
+                if raster and raster.parts:
+                    return ee.Image(ee.deserializer.decode(raster.parts[0].image)).getMapId()["tile_fetcher"]
             image = ee.FeatureCollection(asset.gee_id).style(color="169cad", fillColor="169cad28", width=2)
             return image.getMapId()["tile_fetcher"]
         image = asset_images(store, asset)[0][1]
@@ -450,7 +519,14 @@ def inspect_asset(store, asset_id: str, lon: float, lat: float) -> dict:
             hits = ee.FeatureCollection(features).filterBounds(point).getInfo()["features"]
             return {"values": {f"要素 {i}": item["properties"] for i, item in enumerate(hits, start=1)}, "scale": None}
         if asset.kind == "vector":
-            hits = ee.FeatureCollection(asset.gee_id).filterBounds(point).limit(1).getInfo()["features"]
+            if asset.ref == "run_raster" and asset.run_id and asset.output_id:
+                raster = store.get_raster(asset.run_id, asset.output_id)
+                if not raster or not raster.vector_collection:
+                    return {"values": {}, "scale": None}
+                fc = ee.FeatureCollection(ee.deserializer.decode(raster.vector_collection))
+            else:
+                fc = ee.FeatureCollection(asset.gee_id)
+            hits = fc.filterBounds(point).limit(1).getInfo()["features"]
             return {"values": hits[0]["properties"] if hits else {}, "scale": None}
         image = asset_images(store, asset)[0][1]
         grid = image.select([0]).projection()

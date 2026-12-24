@@ -86,6 +86,8 @@ class _Serializer:
     def encode(obj):
         if isinstance(obj, Image):
             return {"type": "Image", "name": obj.name}
+        if isinstance(obj, FeatureCollection):
+            return {"type": "FeatureCollection", "count": len(obj.features)}
         if isinstance(obj, Projection):
             return {"type": "Projection", "crs": obj.crs}
         raise TypeError(f"Cannot serialize {type(obj).__name__}")
@@ -397,7 +399,7 @@ print("Lesotho area: 30355 km2")
         self.assertEqual(run.layers[0].title, "Lesotho NDVI")
         self.assertTrue(run.layers[0].focus)
         self.assertEqual(run.layers[0].bounds, (27.0, -30.7, 29.5, -28.5))
-        self.assertEqual(run.layers[0].legend, {"0": "ffffff", "1": "008000"})
+        self.assertEqual(run.layers[0].legend, {"0": "#ffffff", "1": "#008000"})
         saved_raster = self.store.get_raster(run.id, "sandbox_layer_1")
         self.assertIsNotNone(saved_raster)
         self.assertEqual(saved_raster.visualization, {"min": 0, "max": 1, "palette": ["ffffff", "008000"]})

@@ -68,7 +68,7 @@ export interface TaskRun extends RunSummary {
   product_id: string | null;
   steps: {id: string; title: string; status: 'running' | 'complete' | 'failed'; seconds: number | null; error: string | null; inputs?: AnalysisSource[]; parameters?: Record<string, unknown>}[];
   tables: Table[];
-  layers: {kind: 'raster' | 'points'; title: string; url: string; legend: Record<string, string>; bounds: Bbox | null; focus?: boolean; visible?: boolean; metadata?: LayerInfo; replaces?: string | null}[];
+  layers: {kind: 'raster' | 'points'; layer_kind?: LayerKind | null; source_asset_id?: string | null; asset_type?: AssetType | null; title: string; url: string; legend: Record<string, string>; bounds: Bbox | null; focus?: boolean; visible?: boolean; metadata?: LayerInfo; replaces?: string | null}[];
   reply: string;
   suggested_next_steps?: string[];
   error_code?: string | null;
@@ -190,6 +190,7 @@ export interface AssetDetail extends Asset {
   preview_period?: string;
   periods?: string[];
   feature_count?: number;
+  vector_geom_type?: VectorGeomType;
   layer_url?: string;
   geojson?: GeoJSON.FeatureCollection;
   table?: Table;
@@ -231,9 +232,27 @@ export interface Inspection {
   values: Record<string, unknown>;
 }
 
+export type LayerKind = 'raster_singleband' | 'raster_multiband' | 'vector';
+export type AssetType = 'FeatureCollection' | 'Image' | 'ImageCollection';
+export type VectorGeomType = 'point' | 'line' | 'polygon' | 'mixed';
+
+export interface VectorStyle {
+  color: string;
+  width: number;
+  strokeOpacity?: number;
+  lineType?: 'solid' | 'dashed';
+  fillColor: string;
+  fillOpacity: number;
+  pointSize: number;
+}
+
 export interface LayerInfo {
   dataset?: string;
   categorical?: boolean;
+  layer_kind?: LayerKind;
+  asset_type?: AssetType;
+  vector_geom_type?: VectorGeomType;
+  vector_style?: VectorStyle;
   bands?: string[];
   periods?: string[];
   processing?: string[];
@@ -253,33 +272,53 @@ export interface LayerInfo {
   };
 }
 
-export type StyleMode = 'original' | 'gray' | 'terrain' | 'sequential' | 'heat' | 'classes' | 'contrast' | 'true_color' | 'false_color' | 'rgb';
+export type StyleMode =
+  | 'original' | 'ocean' | 'vegetation' | 'desert' | 'urban' | 'glacier'
+  | 'gray' | 'terrain' | 'sequential' | 'diverging' | 'heat'
+  | 'classes' | 'contrast' | 'brand' | 'true_color' | 'false_color' | 'rgb' | 'vector';
+
 export interface LayerTile {
   tile_url: string;
   style_url?: string;
+  layer_kind?: LayerKind;
+  asset_type?: AssetType;
+  vector_geom_type?: VectorGeomType;
   display?: {
     mode: StyleMode;
+    legend_type?: 'gradient' | 'categorical' | 'rgb' | 'vector';
     visualization: NonNullable<LayerInfo['visualization']>;
     legend: Record<string, string>;
     unit?: string;
     range?: [number, number];
+    reverse?: boolean;
+    stretch?: 'auto' | 'p2_98' | 'original' | 'custom';
+    vector_style?: VectorStyle;
+    hidden_values?: number[];
+    custom_colors?: Record<string, string>;
   };
 }
 
 export interface RasterStyleProfile {
-  kind: 'imagery' | 'continuous' | 'categorical';
+  kind: 'imagery' | 'continuous' | 'categorical' | 'vector';
+  layerKind?: LayerKind;
+  vectorGeomType?: VectorGeomType;
   bands: string[];
   presets: Partial<Record<'true_color' | 'false_color', string[]>>;
   classBand?: string;
   classes: {value: number; label: string; color: string}[];
   discoverClasses?: boolean;
   terrain: string[];
+  vectorStyle?: VectorStyle;
 }
 
 export interface MapLayer {
   id: string;
   title: string;
   visible: boolean;
+  layerKind?: LayerKind;
+  sourceAssetId?: string | null;
+  assetType?: AssetType | null;
+  opacity?: number;
   asset?: Asset;
   tile?: string;
   styleUrl?: string;

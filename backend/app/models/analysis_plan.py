@@ -402,6 +402,11 @@ class RasterArtifact(BaseModel):
     projection: dict
     visualization: dict | None = None
     classes: list[int] = Field(default_factory=list)
+    class_metadata: list[dict] = Field(default_factory=list)
+    asset_type: Literal["Image", "FeatureCollection"] = "Image"
+    vector_geom_type: Literal["point", "line", "polygon", "mixed"] | None = None
+    vector_collection: dict | None = None
+    vector_style: dict | None = None
     processing: list[str] = Field(default_factory=list)
     recipe: str | None = None
 

@@ -373,10 +373,21 @@ export function WorkspaceMap(props: Props) {
       }
     }
     active.forEach((item, index) => {
+      const targetOpacity = item.opacity ?? 0.85;
       const old = overlays.current.get(item.id);
       if (old?.data.tile === item.tile && old) {
-        if (old.layer instanceof L.GridLayer) old.layer.setZIndex((index + 1) * 2);
+        if (old.layer instanceof L.GridLayer) {
+          old.layer.setZIndex((index + 1) * 2);
+          if ((old.data.opacity ?? 0.85) !== targetOpacity) {
+            old.layer.setOpacity(targetOpacity);
+          }
+        } else if (old.layer instanceof L.Path || old.layer instanceof L.GeoJSON) {
+          if ((old.data.opacity ?? 0.85) !== targetOpacity) {
+            old.layer.setStyle({opacity: targetOpacity, fillOpacity: Math.min(0.8, targetOpacity * 0.25)});
+          }
+        }
         old.previous?.setZIndex((index + 1) * 2 - 1);
+        old.data = item;
         return;
       }
       let layer: L.Layer | undefined;
@@ -384,7 +395,7 @@ export function WorkspaceMap(props: Props) {
         const bounds = item.bounds && item.bounds.every(Number.isFinite) &&
           item.bounds[2] > item.bounds[0] && item.bounds[2] - item.bounds[0] < 180 && item.bounds[3] > item.bounds[1]
           ? boundsOf(item.bounds) : undefined;
-        const tile = new AnalysisTiles(item.tile, {pane: 'analysis', maxZoom: 18, opacity: .83, bounds,
+        const tile = new AnalysisTiles(item.tile, {pane: 'analysis', maxZoom: 18, opacity: targetOpacity, bounds,
           keepBuffer: 0, updateWhenIdle: true, zIndex: (index + 1) * 2, attribution: 'Google Earth Engine'}, failures => {
           if (overlays.current.get(item.id) !== entry) return;
           const auth = failures.find(error => error instanceof ApiError && (error.status === 401 || error.status === 403));

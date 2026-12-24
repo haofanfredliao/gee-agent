@@ -89,10 +89,37 @@ def _layer(asset_id, store):
     asset = assets.asset_get(store, asset_id)
     url = layer_styles.asset_url(asset_id)
     tile_url = url + "/tiles/{z}/{x}/{y}.png"
+    if asset.kind == "vector":
+        vgt = asset.metadata.get("vector_geom_type")
+        if not vgt:
+            try:
+                vgt = layer_styles.detect_vector_geom_type(store, layer_styles.Source(url, asset=asset))
+            except WorkflowError:
+                vgt = None
+        return {
+            **layer_styles.current(store, url, tile_url),
+            "style_url": url + "/style",
+            "layer_kind": "vector",
+            "asset_type": "FeatureCollection",
+            **({"vector_geom_type": vgt} if vgt else {}),
+        }
     if asset.kind not in {"raster", "collection"}:
         return {"tile_url": tile_url}
     layer_styles.default_class_style(store, asset)
-    return {**layer_styles.current(store, url, tile_url), "style_url": url + "/style"}
+    bands = asset.metadata.get("bands") or []
+    layer_kind = asset.metadata.get("layer_kind") or ("raster_multiband" if len(bands) >= 3 else "raster_singleband")
+    return {
+        **layer_styles.current(store, url, tile_url),
+        "style_url": url + "/style",
+        "layer_kind": layer_kind,
+        "asset_type": "ImageCollection" if asset.kind == "collection" else "Image",
+    }
+
+
+@router.get("/assets/{asset_id}/unique-values")
+async def asset_unique_values(asset_id: AssetId, band: str | None = None, store: WorkbenchStore = Depends(workbench_store)):
+    return await run_remote(lambda: layer_styles.discover_unique_values(
+        store, layer_styles.source_for(store, layer_styles.asset_url(asset_id)), band))
 
 
 @router.get("/assets/{asset_id}/style")
