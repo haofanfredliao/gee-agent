@@ -57,8 +57,14 @@ class TaskTable(BaseModel):
     sources: list[str] = Field(default_factory=list)
 
 
+LayerKind = Literal["raster_singleband", "raster_multiband", "vector"]
+
+
 class TaskLayer(BaseModel):
     kind: Literal["raster", "points"]
+    layer_kind: LayerKind | None = None
+    source_asset_id: str | None = None
+    asset_type: Literal["FeatureCollection", "Image", "ImageCollection"] | None = None
     title: str
     url: str
     legend: dict[str, str] = Field(default_factory=dict)

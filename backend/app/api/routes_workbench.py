@@ -83,9 +83,23 @@ def _run_details(run: WorkbenchRun, store: WorkbenchStore) -> WorkbenchRun:
             layer.url = layer.url.replace("/api/lab2/products/", "/api/workbench/evi/", 1)
         if (ref := RasterOutputRef.from_url(layer.url)) and ref.run_id == run.id:
             raster = store.get_raster(ref.run_id, ref.artifact_id)
-            if raster and raster.visualization:
-                layer.metadata.update(dataset=raster.dataset, bands=raster.visualization.get("bands", raster.bands),
-                                      visualization=raster.visualization, categorical=bool(raster.classes))
+            if raster:
+                if raster.asset_type == "FeatureCollection":
+                    layer.layer_kind = "vector"
+                    layer.asset_type = "FeatureCollection"
+                    layer.metadata.update(dataset=raster.dataset, bands=[], layer_kind="vector",
+                                          asset_type="FeatureCollection",
+                                          **({"vector_geom_type": raster.vector_geom_type} if raster.vector_geom_type else {}),
+                                          **({"vector_style": raster.vector_style} if raster.vector_style else {}))
+                else:
+                    bands = (raster.visualization or {}).get("bands", raster.bands)
+                    layer.layer_kind = layer.layer_kind or ("raster_multiband" if len(bands) >= 3 else "raster_singleband")
+                    layer.asset_type = layer.asset_type or "Image"
+                    if raster.visualization:
+                        layer.metadata.update(dataset=raster.dataset, bands=bands,
+                                              visualization=raster.visualization,
+                                              categorical=bool(raster.classes or raster.class_metadata),
+                                              layer_kind=layer.layer_kind, asset_type=layer.asset_type)
     run.outputs = summarize(run.model_dump()).outputs
     return run
 
@@ -106,12 +120,36 @@ async def raster_layer(run_id: str, artifact_id: str, store: WorkbenchStore = De
 def _raster_layer(run_id, artifact_id, store):
     source_id = f"/api/workbench/runs/{run_id}/rasters/{artifact_id}"
     display = layer_styles.current(store, source_id, source_id + "/tiles/{z}/{x}/{y}.png")
+    raster = store.get_raster(run_id, artifact_id)
     try:
         if "display" not in display:
             tile_fetcher(store, run_id, artifact_id)
     except WorkflowError as exc:
         raise HTTPException(exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
-    return {**display, "style_url": source_id + "/style"}
+    extra: dict = {"style_url": source_id + "/style"}
+    if raster:
+        if raster.asset_type == "FeatureCollection":
+            extra["layer_kind"] = "vector"
+            extra["asset_type"] = "FeatureCollection"
+            if raster.vector_geom_type:
+                extra["vector_geom_type"] = raster.vector_geom_type
+        else:
+            bands = (raster.visualization or {}).get("bands", raster.bands)
+            extra["layer_kind"] = "raster_multiband" if len(bands) >= 3 else "raster_singleband"
+            extra["asset_type"] = "Image"
+    return {**display, **extra}
+
+
+@router.get("/runs/{run_id}/rasters/{artifact_id}/unique-values")
+async def raster_unique_values(run_id: str, artifact_id: str, band: str | None = None,
+                               store: WorkbenchStore = Depends(workbench_store)):
+    def load():
+        source = layer_styles.source_for(store, f"/api/workbench/runs/{run_id}/rasters/{artifact_id}")
+        return layer_styles.discover_unique_values(store, source, band)
+    try:
+        return await run_remote(load)
+    except WorkflowError as exc:
+        raise HTTPException(exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
 
 
 @router.get("/runs/{run_id}/rasters/{artifact_id}/style")
