@@ -132,7 +132,15 @@ class ConversationPage(BaseModel):
     before: str | None = None
 
 
+class PrimaryResult(BaseModel):
+    value: int | float | str
+    unit: str | None = None
+    label: str | None = None
+    source: Literal["emit_answer", "stdout"]
+
+
 class WorkbenchRun(RunSummary):
+    primary_result: PrimaryResult | None = None
     action: str | None = None
     intent: Literal["answer", "knowledge", "inspect_workspace", "map", "analysis", "clarify"] | None = None
     sources: list[KnowledgeSource] = Field(default_factory=list)

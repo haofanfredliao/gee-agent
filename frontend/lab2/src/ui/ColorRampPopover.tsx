@@ -156,16 +156,16 @@ export function ColorRampPopover({
           className={`ui-popover ui-ramp-popover ${coords.placed ? 'is-placed' : ''}`}
           style={{top: coords.top, left: coords.left, width: 224}}
         >
-          {brandRamps.length > 0 && (
-            <div className="ui-popover-group">
-              <div className="ui-ramp-group-title">品牌单色阶</div>
-              {brandRamps.map(renderOption)}
-            </div>
-          )}
           {analysisRamps.length > 0 && (
             <div className="ui-popover-group">
-              <div className="ui-ramp-group-title">分析色带</div>
+              <div className="ui-ramp-group-title">常用分析色带</div>
               {analysisRamps.map(renderOption)}
+            </div>
+          )}
+          {brandRamps.length > 0 && (
+            <div className="ui-popover-group">
+              <div className="ui-ramp-group-title">单色渐变</div>
+              {brandRamps.map(renderOption)}
             </div>
           )}
         </div>,

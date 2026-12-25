@@ -2,7 +2,7 @@
 
 from colorsys import hsv_to_rgb
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import cycle
 import json
 import re
@@ -15,7 +15,7 @@ from pydantic import Field, model_validator
 from backend.app.core.errors import WorkflowError
 from backend.app.models.analysis_plan import AnalysisInput, Band, RasterArtifact
 from backend.app.models.workbench import RasterOutputRef, TaskLayer, WorkbenchRun
-from backend.app.models.workspace_assets import AssetRecord
+from backend.app.models.workspace_assets import AssetRecord, Bounds
 from backend.app.services import analysis_engine as engine, public_catalog, raster_display, workspace_assets as assets
 from backend.app.services.annual_evi import LAND_USE_ASSET
 from backend.app.services.earth_engine import current_project
@@ -69,6 +69,7 @@ class VectorStyleSpec(AnalysisInput):
 
 
 class StyleRequest(AnalysisInput):
+    sampling_bounds: Bounds | None = None
     mode: StyleMode
     bands: list[Band] = Field(default_factory=list, max_length=3)
     minimum: float | None = Field(default=None, allow_inf_nan=False)
@@ -105,6 +106,7 @@ class Source:
     asset: AssetRecord | None = None
     artifact: RasterArtifact | None = None
     target: raster_display.LayerTarget | None = None
+    sampling_bounds: Bounds | None = None
 
     @property
     def dataset(self) -> str | None:
@@ -317,7 +319,7 @@ def detect_vector_geom_type(store, source: Source) -> str:
     try:
         def _sample():
             fc = source.feature_collection(store)
-            hist = fc.limit(50).map(lambda f: ee.Feature(None, {"_gt": f.geometry().type()})).aggregate_histogram("_gt").getInfo()
+            hist = fc.filter(ee.Filter.notNull([".geo"])).limit(50).map(lambda f: ee.Feature(None, {"_gt": f.geometry().type()})).aggregate_histogram("_gt").getInfo()
             return _classify_vector_geom_types(hist.keys() if isinstance(hist, dict) else [])
         return assets.gee_read(_sample)
     except WorkflowError:
@@ -450,25 +452,26 @@ def _tile_image(store, source, saved):
         return styled.getMapId({"format": "png"})["tile_fetcher"]
     bands = saved["visualization"]["bands"]
     raw_image = source.image(store, bands)
-    try:
-        image = raw_image.select(bands)
+
+    def render(image):
         if values := saved.get("values"):
-            hidden = set(saved.get("hidden_values") or [])
+            hidden = saved.get("hidden_values", [])
             if hidden:
-                visible_values = [v for v in values if v not in hidden]
-                if visible_values:
-                    mask = image.remap(visible_values, [1] * len(visible_values), 0).eq(1)
-                    image = image.updateMask(mask)
-                else:
-                    image = image.updateMask(ee.Image.constant(0))
-            image = image.remap(values, list(range(len(values)))).rename(bands)
+                image = image.updateMask(image.remap(hidden, [0] * len(hidden), 1))
+            indexes = list(range(len(values)))
+            if saved.get("class_discovery") == "sampled" or (saved.get("sampling_bounds") and saved.get("class_discovery") == "exact"):
+                # Reserve a neutral color for valid classes missing from the coarse histogram.
+                image = image.remap(values, indexes, len(values)).updateMask(image.mask())
+            else:
+                image = image.remap(values, indexes)
+            image = image.rename(bands)
         return image.getMapId({**saved["visualization"], "format": "png"})["tile_fetcher"]
+
+    try:
+        return render(raw_image.select(bands))
     except ee.EEException as exc:
         if len(bands) == 1 and "band pattern" in str(exc).lower():
-            image = raw_image.select([0]).rename(bands)
-            if values := saved.get("values"):
-                image = image.remap(values, list(range(len(values)))).rename(bands)
-            return image.getMapId({**saved["visualization"], "format": "png"})["tile_fetcher"]
+            return render(raw_image.select([0]).rename(bands))
         raise
 
 
@@ -482,11 +485,36 @@ def tile_fetcher(store, source_id, version):
     return _styled_maps.read((store.path, current_project(), source_id, version), load)
 
 
+def _sampling_roi(store, source: Source, image):
+    """Resolves a bounded sampling ROI for stretch / unique-value reducers without rewriting analysis bounds."""
+    if source.sampling_bounds is not None:
+        west, south, east, north = source.sampling_bounds
+        if not (-180 <= west < east <= 180 and -90 <= south < north <= 90 and east - west < 180):
+            raise WorkflowError("style_viewport", "请放大到局部区域后重新选择视野。")
+        return ee.Geometry.Rectangle(list(source.sampling_bounds), proj="EPSG:4326", geodesic=False)
+    if source.artifact and source.artifact.regions:
+        return engine._union(source.artifact.regions, store)
+    for bounds in (
+        source.artifact.bounds if source.artifact else None,
+        source.target.layer.bounds if source.target else None,
+        source.asset.metadata.get("bounds") if source.asset else None,
+    ):
+        if not isinstance(bounds, (list, tuple)) or len(bounds) != 4:
+            continue
+        try:
+            west, south, east, north = map(float, bounds)
+        except (ValueError, TypeError):
+            continue
+        if -180 <= west < east <= 180 and -90 <= south < north <= 90 and east - west < 180:
+            return ee.Geometry.Rectangle([west, south, east, north], proj="EPSG:4326", geodesic=False)
+    return image.geometry()
+
+
 def _ranges(store, source, bands, common_stretch, percentiles=(5, 95)):
     p_low, p_high = percentiles
     raw_image = source.image(store, bands)
     image = _select_with_singleband_fallback(raw_image, bands)
-    roi = engine._union(source.artifact.regions, store) if source.artifact and source.artifact.regions else image.geometry()
+    roi = _sampling_roi(store, source, image)
     projection = image.select([0]).projection()
     try:
         ranges = image.reduceRegion(ee.Reducer.percentile([p_low, p_high]), roi, projection.nominalScale(), projection,
@@ -526,25 +554,32 @@ def _discover_classes(store, source, band):
         if btypes[target_band]["precision"] != "int":
             raise WorkflowError("style_classes_required", "按唯一值显示需要整数编码的单波段栅格。")
         projection = image.projection()
-        roi = engine._union(source.artifact.regions, store) if source.artifact and source.artifact.regions else image.geometry()
-        statistics = image.reduceRegion(ee.Reducer.frequencyHistogram().unweighted(), roi,
-                                        projection.nominalScale(), projection, maxPixels=MAX_CLASS_PIXELS, tileScale=4)
+        roi = _sampling_roi(store, source, image)
+
+        def histogram(best_effort):
+            statistics = image.reduceRegion(ee.Reducer.frequencyHistogram().unweighted(), roi,
+                                            projection.nominalScale(), projection, bestEffort=best_effort,
+                                            maxPixels=MAX_CLASS_PIXELS, tileScale=4)
+            return ee.Dictionary(statistics.get(target_band, {})).keys().slice(0, MAX_DISCOVERED_CLASSES + 1).getInfo()
+
+        method = "exact"
         try:
-            values = ee.Dictionary(statistics.get(target_band, {})).keys().slice(0, MAX_DISCOVERED_CLASSES + 1).getInfo()
+            values = histogram(False)
         except ee.EEException as exc:
-            if "Too many pixels" in str(exc):
-                raise WorkflowError("style_classes_extent", "图层范围过大，无法在原始分辨率读取唯一值。") from exc
-            raise
+            if "too many pixels" not in str(exc).lower():
+                raise
+            method = "sampled"
+            values = histogram(True)
         if not 0 < len(values) <= MAX_DISCOVERED_CLASSES:
             raise WorkflowError("style_classes_required", f"唯一值样式支持 1 到 {MAX_DISCOVERED_CLASSES} 个编码。")
-        return sorted(int(float(value)) for value in values)
+        return sorted(int(float(value)) for value in values), method
 
-    values = _unique_values.read((store.path, current_project(), source.id, band), lambda: assets.gee_read(read))
+    values, method = _unique_values.read((store.path, current_project(), source.id, band, source.sampling_bounds), lambda: assets.gee_read(read))
     return [{"value": value, "label": str(value), "color": color}
-            for value, color in zip(values, _class_colors(len(values)))]
+            for value, color in zip(values, _class_colors(len(values)))], method
 
 
-def discover_unique_values(store, source: Source, band: str | None = None) -> dict:
+def discover_unique_values(store, source: Source, band: str | None = None, sampling_bounds=None) -> dict:
     """Samples discrete integer unique values for a single-band raster via frequencyHistogram."""
     if source.is_vector:
         raise WorkflowError("layer_not_raster", "矢量图层不支持栅格唯一值采样。")
@@ -552,8 +587,12 @@ def discover_unique_values(store, source: Source, band: str | None = None) -> di
     target_band = band or (info["bands"][0] if info["bands"] else None)
     if not target_band:
         raise WorkflowError("style_bands_required", "找不到可采样的波段。")
-    classes = _discover_classes(store, source, target_band)
-    return {"band": target_band, "classes": classes}
+    if info["classes"] and target_band == info["classBand"]:
+        return {"band": target_band, "classes": info["classes"], "method": "metadata"}
+    if sampling_bounds:
+        source = replace(source, sampling_bounds=tuple(sampling_bounds))
+    classes, method = _discover_classes(store, source, target_band)
+    return {"band": target_band, "classes": classes, "method": method}
 
 
 def apply(store, source, request: StyleRequest, *, info=None, initial=False):
@@ -586,17 +625,20 @@ def apply(store, source, request: StyleRequest, *, info=None, initial=False):
             return current(store, source.id, source.tile_url)
 
     info = info or profile(store, source)
+    if request.sampling_bounds:
+        source = replace(source, sampling_bounds=request.sampling_bounds)
     bands = list(request.bands)
     values = []
     unit = ""
     legend_type = "gradient"
     if request.mode in CLASS_MODES:
         legend_type = "categorical"
+        method = "metadata"
         classes = info["classes"]
         class_band = info["classBand"]
         if not classes and info.get("discoverClasses"):
             class_band = info["bands"][0]
-            classes = _discover_classes(store, source, class_band)
+            classes, method = _discover_classes(store, source, class_band)
         if not classes:
             raise WorkflowError("style_classes_required", "该影像没有可核对的分类编码。")
         if request.mode == "brand":
@@ -631,7 +673,7 @@ def apply(store, source, request: StyleRequest, *, info=None, initial=False):
         if request.minimum is None:
             base = source.artifact.visualization if source.artifact else None
             use_base = (
-                base and not source.artifact.classes
+                base and not request.sampling_bounds and not source.artifact.classes
                 and bands == base.get("bands", source.artifact.bands)
                 and request.mode != "true_color"
                 and request.stretch != "p2_98"
@@ -662,6 +704,14 @@ def apply(store, source, request: StyleRequest, *, info=None, initial=False):
         "unit": unit,
         "reverse": request.reverse,
     }
+    if request.sampling_bounds:
+        saved["sampling_bounds"] = request.sampling_bounds
+    if request.mode in CLASS_MODES:
+        saved["class_discovery"] = method
+        if method == "sampled" or (method == "exact" and request.sampling_bounds):
+            visualization["max"] = [len(values)]
+            visualization["palette"] = [*colors, "#9098a1"]
+            legend["其他未识别值"] = "#9098a1"
     if request.stretch:
         saved["stretch"] = request.stretch
     if request.hidden_values:

@@ -34,6 +34,16 @@ def answer_from_run(run):
     """Choose one explicit scalar without comparing any candidate to the answer key."""
     if run.get("status") != "complete":
         return None, "incomplete"
+    primary = run.get("primary_result")
+    if primary:
+        value = primary["value"]
+        if isinstance(value, str) and NUMBER.fullmatch(value.strip()):
+            value = float(value.replace(",", ""))
+        if type(value) in (int, float) and math.isfinite(value):
+            return value, primary["source"]
+        return None, "non_numeric_primary"
+    if "primary_result" in run and run.get("action") == "run_gee_python":
+        return None, "missing_primary"
     reply = run.get("reply", "")
     labeled = FINAL_ANSWER.findall(reply)
     if len(labeled) == 1:
@@ -52,6 +62,13 @@ def answer_from_run(run):
     if len(values) == 1:
         return values[0], "table"
     return None, "ambiguous_output" if values or reply_numbers else "no_numeric_output"
+
+
+def reply_contains_primary(run):
+    value, source = answer_from_run(run)
+    if source not in ("emit_answer", "stdout"):
+        return None
+    return any(float(token.replace(",", "")) == value for token in NUMBER.findall(run.get("reply", "")))
 
 
 def worker():
@@ -103,6 +120,7 @@ def run_case(case, index, output, timeout):
     result = {
         "index": index, "id": case["id"], "title": case["title"], "difficulty": case["difficulty"],
         "question_length": len(question), "status": run["status"], "error_code": run.get("error_code"),
+        "reply_contains_primary": reply_contains_primary(run),
         "action": run.get("action"), "extraction": extraction, "observed": observed, "expected": expected,
         "numeric_match_2sf": correct, "has_table_evidence": bool(run.get("tables")),
         "absolute_error": abs(observed - expected) if observed is not None else None,
@@ -135,7 +153,9 @@ def main():
         rows = json.loads((output / "results.json").read_text())
         for row in rows:
             if row["trace"]:
-                value, extraction = answer_from_run(json.loads((output / row["trace"]).read_text()))
+                run = json.loads((output / row["trace"]).read_text())
+                value, extraction = answer_from_run(run)
+                row["reply_contains_primary"] = reply_contains_primary(run)
                 row.update(observed=value, extraction=extraction,
                            absolute_error=abs(value-row["expected"]) if value is not None else None,
                            numeric_match_2sf=value is not None and round_sig(value) == round_sig(row["expected"]))
@@ -161,7 +181,7 @@ def main():
         "evaluator_sha256": sha256(Path(__file__).read_bytes()).hexdigest(),
         "protocol": "One autonomous original question via WorkbenchRequest and execute_run; leading benchmark ID removed. "
                     "No attached data or prior conversation. Existing retries count within the same attempt. "
-                    "Score one explicit numeric reply or one numeric table cell at two significant figures. "
+                    "Prefer the recorded primary scalar, with legacy reply/table fallback at two significant figures. "
                     "Ambiguous outputs fail; evidence availability recorded separately.",
     })
     results = []

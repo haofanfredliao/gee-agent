@@ -114,7 +114,7 @@ export function Composer(props: Props) {
       onCompositionEnd={event => {composing.current = false; track(event.currentTarget.value, event.currentTarget.selectionStart);}}
       aria-autocomplete="list" aria-controls={menu?.mode === 'mention' ? 'composer-options' : undefined}
       aria-activedescendant={menu?.mode === 'mention' && results.length ? `composer-option-${active}` : undefined}
-      maxLength={2400} placeholder={copy.conversation.placeholder} />
+      maxLength={8000} placeholder={copy.conversation.placeholder} />
     {menu && <div className="composer-picker surface" aria-label="添加引用">
       {menu.mode === 'plus' && <input ref={searchInput} type="search" aria-label="搜索可引用对象"
         placeholder="搜索资产、绘图或运行结果" value={search} onChange={event => {setSearch(event.target.value); setSelected(0);}}
@@ -134,7 +134,10 @@ export function Composer(props: Props) {
         if (menu?.mode === 'plus') close();
         else {setSelected(0); setSearch(''); setMenu({mode: 'plus'});}
       }}>＋</button>
-      <span className="small muted grow">Enter 发送 · Shift+Enter 换行</span>
+      <span className="small muted grow">
+        Enter 发送 · Shift+Enter 换行
+        {props.message.length >= 6000 && ` · ${props.message.length.toLocaleString()} / 8,000`}
+      </span>
       <button className="primary" disabled={props.disabled || !props.message.trim()} type="submit">{copy.conversation.send} ↑</button>
     </div>
     {props.error && <p className="error small" role="alert">{props.error}</p>}

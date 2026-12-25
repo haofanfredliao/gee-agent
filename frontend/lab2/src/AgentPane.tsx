@@ -2,6 +2,7 @@ import {useEffect, useRef, useState, type FormEvent, type MouseEvent} from 'reac
 import {Composer} from './Composer';
 import {IconButton} from './Icon';
 import {DataTable, Plot, formatCell, suggestChart, type PlotView} from './Charts';
+import {MarkdownText} from './ui/MarkdownText';
 import {copy} from './copy';
 import {PanelResize} from './PanelResize';
 import {FloatingPopover, type FloatingMenuGroup} from './ui';
@@ -538,7 +539,11 @@ function Turn({run, workspaceId, savedAssets, now, open, pin, onViewSource, onPi
       ))}
 
       {/* 4. Reply text, sources, choices, quality, and inline table */}
-      {reply && <p className={coverageWarning ? 'warning' : run.status === 'failed' ? 'error' : 'reply'}>{reply}</p>}
+      {reply && (
+        coverageWarning || run.status === 'failed'
+          ? <p className={coverageWarning ? 'warning' : 'error'}>{reply}</p>
+          : <MarkdownText text={reply} className="reply reply-markdown" />
+      )}
       {Boolean(run.sources?.length) && <div className="knowledge-sources" aria-label={copy.run.sources}>
         {run.sources?.map(source => <a key={source.url} href={source.url} target="_blank" rel="noreferrer">
           {source.index && `[${source.index}] `}{source.title} ↗</a>)}

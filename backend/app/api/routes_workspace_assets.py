@@ -117,9 +117,11 @@ def _layer(asset_id, store):
 
 
 @router.get("/assets/{asset_id}/unique-values")
-async def asset_unique_values(asset_id: AssetId, band: str | None = None, store: WorkbenchStore = Depends(workbench_store)):
+async def asset_unique_values(asset_id: AssetId, band: str | None = None,
+    sampling_bounds: list[float] | None = Query(None, min_length=4, max_length=4),
+    store: WorkbenchStore = Depends(workbench_store)):
     return await run_remote(lambda: layer_styles.discover_unique_values(
-        store, layer_styles.source_for(store, layer_styles.asset_url(asset_id)), band))
+        store, layer_styles.source_for(store, layer_styles.asset_url(asset_id)), band, sampling_bounds))
 
 
 @router.get("/assets/{asset_id}/style")

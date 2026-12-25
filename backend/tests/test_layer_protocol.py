@@ -172,6 +172,50 @@ class LayerProtocolTest(unittest.TestCase):
                 workspace_assets.gee_read(lambda: (_ for _ in ()).throw(ee.EEException("Image.select: Band pattern 'band' did not match any bands.")))
         self.assertIn("Band pattern 'band' did not match", str(ctx.exception))
 
+    def test_sampling_roi_uses_artifact_bounds_when_regions_empty(self):
+        ctx = _DummyCtx(self.store, self.run)
+        code_sandbox._publish_sandbox_layers(
+            ctx,
+            [
+                {
+                    "title": "MODIS EVI median",
+                    "image": {"result": "0", "values": {}},
+                    "projection": {"result": "0", "values": {}},
+                    "visualization": {"min": 0, "max": 6000},
+                    "bands": ["EVI"],
+                    "bounds": [15.0, 30.0, 16.0, 31.0],
+                    "focus": True,
+                    "legend": {},
+                    "asset_type": "Image",
+                    "layer_kind": "raster_singleband",
+                }
+            ],
+        )
+        artifact = self.store.get_raster(self.run.id, "sandbox_layer_1")
+        self.assertEqual(artifact.bounds, (15.0, 30.0, 16.0, 31.0))
+        source = layer_styles.source_for(self.store, f"/api/workbench/runs/{self.run.id}/rasters/sandbox_layer_1")
+        captured = {}
+
+        class _FakeGeom:
+            pass
+
+        class _FakeImage:
+            def geometry(self):
+                raise AssertionError("should not fall back to unbounded image.geometry() when artifact.bounds exists")
+
+        with patch.object(ee.Geometry, "Rectangle", side_effect=lambda coords, **kw: captured.update({"coords": coords, "kw": kw}) or _FakeGeom()):
+            roi = layer_styles._sampling_roi(self.store, source, _FakeImage())
+        self.assertIsInstance(roi, _FakeGeom)
+        self.assertEqual(captured["coords"], [15.0, 30.0, 16.0, 31.0])
+        self.assertEqual(captured["kw"].get("geodesic"), False)
+        self.store.save(self.run)
+        legacy = layer_styles.source_for(self.store, source.id)
+        legacy.artifact.bounds = None
+        with patch.object(ee.Geometry, "Rectangle", return_value="legacy") as rectangle:
+            self.assertEqual(layer_styles._sampling_roi(self.store, legacy, _FakeImage()), "legacy")
+            self.assertEqual(rectangle.call_args.args[0], captured["coords"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

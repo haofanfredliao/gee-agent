@@ -142,10 +142,11 @@ def _raster_layer(run_id, artifact_id, store):
 
 @router.get("/runs/{run_id}/rasters/{artifact_id}/unique-values")
 async def raster_unique_values(run_id: str, artifact_id: str, band: str | None = None,
-                               store: WorkbenchStore = Depends(workbench_store)):
+    sampling_bounds: list[float] | None = Query(None, min_length=4, max_length=4),
+    store: WorkbenchStore = Depends(workbench_store)):
     def load():
         source = layer_styles.source_for(store, f"/api/workbench/runs/{run_id}/rasters/{artifact_id}")
-        return layer_styles.discover_unique_values(store, source, band)
+        return layer_styles.discover_unique_values(store, source, band, sampling_bounds)
     try:
         return await run_remote(load)
     except WorkflowError as exc:

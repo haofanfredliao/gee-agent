@@ -1,5 +1,5 @@
 import {useEffect, useState, type FormEvent} from 'react';
-import {api, type LayerKind, type LayerTile, type MapLayer, type RasterStyleProfile, type Snapshot, type StyleMode, type VectorStyle} from './api';
+import {api, type Bbox, type LayerKind, type LayerTile, type MapLayer, type RasterStyleProfile, type Snapshot, type StyleMode, type VectorStyle} from './api';
 import {CenteredModal, ColorPopover, ColorRampPopover, CustomSelect, NADIR_BRAND_PRIMARIES, rampColorsFor, type CustomSelectOption} from './ui';
 
 type VectorGeomType = 'polygon' | 'polyline' | 'point';
@@ -76,10 +76,11 @@ const DEFAULT_VECTOR: VectorStyle = {
 const UNIQUE_PALETTE_OPTIONS: CustomSelectOption<'classes' | 'contrast' | 'brand'>[] = [
   {value: 'classes', label: '原始分类色'},
   {value: 'contrast', label: '高对比分类'},
-  {value: 'brand', label: '品牌五色循环'},
+  {value: 'brand', label: '柔和五色'},
 ];
 
 export function RasterStyleEditor({
+  getViewport,
   layer,
   request,
   profiles,
@@ -88,6 +89,7 @@ export function RasterStyleEditor({
   onOpacity,
   close,
 }: {
+  getViewport: () => Bbox | null;
   layer: MapLayer;
   request: typeof api;
   profiles: Map<string, Snapshot<RasterStyleProfile>>;
@@ -121,6 +123,8 @@ export function RasterStyleEditor({
   const [customColors, setCustomColors] = useState<Record<string, string>>(layer.display?.custom_colors ?? {});
   const [discoveredClasses, setDiscoveredClasses] = useState<{value: number; label: string; color: string}[]>([]);
   const [discovering, setDiscovering] = useState(false);
+  const [samplingBounds, setSamplingBounds] = useState<Bbox | null>(null);
+  const [sampled, setSampled] = useState(false);
   const [discoverError, setDiscoverError] = useState('');
 
   // Multi-band RGB state
@@ -195,13 +199,16 @@ export function RasterStyleEditor({
   // Auto-sample unique values when switching singleband raster to unique tab
   useEffect(() => {
     if (!info || isVector || isMultiband || rasterTab !== 'unique' || info.classes.length > 0 || !info.discoverClasses || discoveredClasses.length > 0) return;
-    const uniqueUrl = endpoint.replace(/\/style$/, '/unique-values');
+    const query = samplingBounds ? '?' + samplingBounds.map(n => 'sampling_bounds=' + n).join('&') : '';
+    const uniqueUrl = endpoint.replace(/\/style$/, '/unique-values') + query;
     const controller = new AbortController();
     setDiscovering(true);
     setDiscoverError('');
-    request<{band: string; classes: {value: number; label: string; color: string}[]}>(uniqueUrl, undefined, controller.signal)
+    request<{band: string; method: string; classes: {value: number; label: string; color: string}[]}>(uniqueUrl, undefined, controller.signal)
       .then(res => {
-        if (!controller.signal.aborted) setDiscoveredClasses(res.classes ?? []);
+        if (controller.signal.aborted) return;
+        setSampled(res.method === 'sampled');
+        setDiscoveredClasses(res.classes ?? []);
       })
       .catch(err => {
         if (!controller.signal.aborted) setDiscoverError(err instanceof Error ? err.message : '无法采样唯一值');
@@ -210,7 +217,7 @@ export function RasterStyleEditor({
         if (!controller.signal.aborted) setDiscovering(false);
       });
     return () => controller.abort();
-  }, [info, isVector, isMultiband, rasterTab, endpoint]);
+  }, [info, isVector, isMultiband, rasterTab, endpoint, samplingBounds]);
 
   const availableContinuousModes: StyleMode[] = [
     'ocean', 'vegetation', 'desert', 'urban', 'glacier',
@@ -353,6 +360,7 @@ export function RasterStyleEditor({
       try {
         onApply(await request<LayerTile>(endpoint, {
           mode: uniqueMode,
+          sampling_bounds: samplingBounds,
           ...(hiddenValues.length ? {hidden_values: hiddenValues} : {}),
           ...(Object.keys(customColors).length ? {custom_colors: customColors} : {}),
         }));
@@ -378,6 +386,7 @@ export function RasterStyleEditor({
       const targetMode = rampMode;
       onApply(await request<LayerTile>(endpoint, {
         mode: targetMode,
+          sampling_bounds: samplingBounds,
         bands: targetMode === 'original' ? [] : [band || info?.bands[0] || 'band'],
         reverse,
         stretch,
@@ -585,6 +594,15 @@ export function RasterStyleEditor({
         {/* === 4.2.1 SINGLE-BAND RASTER SYMBOLOGY === */}
         {info && !isVector && !isMultiband && (
           <fieldset disabled={busy} className="symbology-fields">
+            {!info.classes.length && <label className="small">
+              <input type="checkbox" checked={Boolean(samplingBounds)} onChange={event => {
+                const bounds = event.target.checked ? getViewport() : null;
+                if (event.target.checked && !bounds) {setError('请等待地图加载完成。'); return;}
+                setDiscoveredClasses([]);
+                setSampled(false);
+                setSamplingBounds(bounds);
+              }} /> 使用当前地图视野估算显示范围和类别
+            </label>}
             <div className="segmented symbology-mode-tabs" role="tablist" aria-label="单波段渲染模式">
               <button type="button" role="tab" aria-pressed={rasterTab === 'continuous'} onClick={() => setRasterTab('continuous')}>连续拉伸</button>
               <button type="button" role="tab" aria-pressed={rasterTab === 'unique'} onClick={() => setRasterTab('unique')}>唯一值分类</button>
@@ -674,6 +692,7 @@ export function RasterStyleEditor({
                     <span className="symbology-label">类别列表（可隐藏背景值或改色）</span>
                     {discovering && <span className="small muted">采样中…</span>}
                   </div>
+                  {sampled && <p className="small muted">类别来自降采样，可能遗漏稀有类别。其他有效值以灰色显示。</p>}
                   {discoverError && <p className="small muted">{discoverError}</p>}
                   {activeClasses.length > 0 ? (
                     <div className="symbology-class-list">

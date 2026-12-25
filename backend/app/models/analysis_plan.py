@@ -407,6 +407,7 @@ class RasterArtifact(BaseModel):
     vector_geom_type: Literal["point", "line", "polygon", "mixed"] | None = None
     vector_collection: dict | None = None
     vector_style: dict | None = None
+    bounds: tuple[float, float, float, float] | None = None
     processing: list[str] = Field(default_factory=list)
     recipe: str | None = None
 

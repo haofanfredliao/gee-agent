@@ -4,7 +4,7 @@ import {copy} from './copy';
 import {PanelResize} from './PanelResize';
 import {RasterStyleEditor, resolveLayerKind} from './RasterStyleEditor';
 import {CenteredModal, CustomSelect, FloatingPopover, type CustomSelectOption, type FloatingMenuGroup} from './ui';
-import {api, ApiError, workspace, type Asset, type AssetDetail, type CatalogItem, type DrawingFeature, type DrawingLayer,
+import {api, ApiError, workspace, type Asset, type Bbox, type AssetDetail, type CatalogItem, type DrawingFeature, type DrawingLayer,
   type LayerTile, type MapLayer, type ProjectPage, type RasterStyleProfile, type Snapshot} from './api';
 import {drawingColor, drawingCounts, shapeNames} from './drawings';
 
@@ -263,6 +263,7 @@ function layerHasLegend(layer: MapLayer): boolean {
 }
 
 interface Props {
+  getViewport: () => Bbox | null;
   request: typeof api;
   projectPages: Map<string, Snapshot<ProjectPage>>;
   styleProfiles: Map<string, Snapshot<RasterStyleProfile>>;
@@ -739,12 +740,16 @@ export function AssetPanel(props: Props) {
             >
               <button
                 type="button"
-                className={`layer-caret ${isExpanded ? 'is-open' : ''}`}
+                className={`layer-caret ${isExpanded ? 'is-open' : ''} ${!layer.features.length ? 'is-empty' : ''}`}
                 aria-label={isExpanded ? '收起要素' : '展开要素'}
                 aria-expanded={isExpanded}
                 disabled={!layer.features.length}
                 onClick={() => toggleLayerExpand(layer.id)}
-              >▸</button>
+              >
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <path d="M5.5 3.75 10.25 8 5.5 12.25" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </button>
               <input type="checkbox" aria-label={`显示 ${layer.title}`} checked={layer.visible} onChange={() => props.onDrawingChange(layer.id, {visible: !layer.visible})} />
               <i className="layer-dot" style={{background: drawingColor(layer.colorIndex)}} />
               <button type="button" className="plain grow layer-title" aria-expanded={isExpanded}
@@ -857,12 +862,16 @@ export function AssetPanel(props: Props) {
               >
                 <button
                   type="button"
-                  className={`layer-caret ${isExpanded ? 'is-open' : ''}`}
+                  className={`layer-caret ${isExpanded ? 'is-open' : ''} ${!hasLegend ? 'is-empty' : ''}`}
                   aria-label={isExpanded ? '收起图例' : '展开图例'}
                   aria-expanded={isExpanded}
                   disabled={!hasLegend}
                   onClick={() => toggleLayerExpand(layer.id)}
-                >▸</button>
+                >
+                  <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                    <path d="M5.5 3.75 10.25 8 5.5 12.25" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                </button>
                 <input
                   type="checkbox"
                   aria-label={`显示 ${layer.title}`}
@@ -1144,6 +1153,8 @@ export function AssetPanel(props: Props) {
     {/* Centered Symbology Modal */}
     {activeStyleLayer && activeStyleLayer.styleUrl && (
       <RasterStyleEditor
+        key={activeStyleLayer.id}
+        getViewport={props.getViewport}
         layer={activeStyleLayer}
         request={request}
         profiles={props.styleProfiles}

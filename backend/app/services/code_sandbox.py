@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import math
 from dataclasses import dataclass, field
 import json
 import os
@@ -19,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.app.core.errors import WorkflowError
 from backend.app.models.analysis_plan import RasterArtifact, RasterPartRecord
-from backend.app.models.workbench import TaskLayer, WorkbenchRun
+from backend.app.models.workbench import PrimaryResult, TaskLayer, WorkbenchRun
 from backend.app.models.workspace_assets import AssetId, AssetRecord, GeometryInput
 from backend.app.services.earth_engine import current_project, scoped_tile_headers
 from backend.app.services.workbench_store import WorkbenchStore
@@ -80,7 +81,7 @@ Runtime environment & interfaces:
 - `load_asset(asset_id)` loads an authorized asset from `WORKSPACE_ASSETS` as a live Earth Engine object (`ee.Geometry`, `ee.FeatureCollection`, `ee.Image`, `ee.ImageCollection`) or table dict (`{"title", "headers", "rows"}`). Always use `load_asset(asset_id)` to access drawings, derived layers, tables, or referenced assets instead of guessing coordinates.
 - `emit_table(title, headers, rows, sources=None)` attaches a structured summary table to the workbench run.
 - `emit_layer(title, ee_obj, vis_params=None, region=None, focus=True, legend=None)` publishes an `ee.Image`, `ee.FeatureCollection`, `ee.Feature`, or `ee.Geometry` to the workbench map (pass the study-area `region` when available so the map focuses cleanly).
-- `emit_answer(value)` optionally records a primary scalar/text answer.
+- `emit_answer(value, unit=None, label=None)` records the requested final scalar or text. For numerical requests call it with a finite number, separate unit and metric label. Keep diagnostic counts in stdout.
 - `request_clarification(question, reason="needs_input")` gracefully stops execution early when a runtime check reveals missing input (`reason="needs_input"`), empty/no-coverage data (`reason="no_data"`), or an unsupported operation (`reason="unsupported"`).
 
 Delivery goals:
@@ -113,8 +114,9 @@ Strict factual boundary (NON-NEGOTIABLE):
 - Respond in the user's language (default to Simplified Chinese if the user wrote in Chinese).
 
 Response style:
-- Lead with the direct conclusion and key numbers (with units where present in the evidence).
-- Follow with 1-2 concise sentences summarizing the data/method actually used (from evidence) and guiding the user to inspect the map layers loaded on the left (if `layers` is non-empty).
+- Lead with the direct conclusion and **bold** key numbers (with units where present in the evidence).
+- Use clean, concise Markdown formatting (e.g., **bold** for key figures/layer names, short bullet points for data/method/layers, inline `code` for dataset IDs) to maximize readability.
+- Follow with 1-2 concise bullets or sentences summarizing the data/method actually used (from evidence) and guiding the user to inspect the map layers loaded on the left (if `layers` is non-empty).
 - Mention warnings only if `warnings` is non-empty.
 - Keep it crisp and conversational — do not dump raw stdout formatting or ASCII divider lines.
 - Provide 1-2 `suggested_next_steps`: short, concrete, directly executable Earth Engine follow-up prompts grounded in the current study area / workspace assets / public GEE datasets (never suggest POI/landmark lookups or unsupported tools).
@@ -165,6 +167,8 @@ class SandboxRunResult:
     ee_init_seconds: float = 0.0
     bounds_seconds: float = 0.0
     answer: Any = None
+    answer_unit: str | None = None
+    answer_label: str | None = None
 
 
 def sandbox_enabled() -> bool:
@@ -372,16 +376,20 @@ def runtime_verify_output(
     return []
 
 
-def _extract_last_number(stdout: str) -> float | None:
-    lines = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
-    if not lines:
-        return None
-    matches = re.findall(r"-?\d+(?:\.\d+)?", lines[-1])
-    if len(matches) == 1:
-        try:
-            return float(matches[0])
-        except ValueError:
+def _primary_result(result: SandboxRunResult, expected_output: str) -> PrimaryResult | None:
+    value = result.answer
+    if value is not None:
+        if type(value) not in (str, int, float) or isinstance(value, float) and not math.isfinite(value):
             return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        return PrimaryResult(value=value, unit=result.answer_unit, label=result.answer_label, source="emit_answer")
+    # Legacy scripts may print a single scalar. Never take the last number from a log.
+    text = result.stdout.strip()
+    if expected_output == "number" and re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", text):
+        number = float(text)
+        if math.isfinite(number):
+            return PrimaryResult(value=number, source="stdout")
     return None
 
 
@@ -799,8 +807,10 @@ def emit_table(title, headers, rows, sources=None):
         "sources": list(sources or ["Google Earth Engine (Python Sandbox)"]),
     }})
 
-def emit_answer(value):
+def emit_answer(value, unit=None, label=None):
     _SANDBOX_DATA["answer"] = value
+    _SANDBOX_DATA["answer_unit"] = str(unit) if unit is not None else None
+    _SANDBOX_DATA["answer_label"] = str(label) if label is not None else None
 
 def request_clarification(question, reason="needs_input"):
     outcome = str(reason or "needs_input").strip().lower()
@@ -946,18 +956,26 @@ def _classify_geom_names(names):
     return "mixed"
 
 def _safe_vector_geom_type(fc, timeout_sec=4.0):
-    box = {{"geom_type": None}}
+    box = {{"geom_type": None, "has_geometry": None}}
     def _worker():
         try:
-            hist = fc.limit(50).map(lambda f: ee.Feature(None, {{"_gt": f.geometry().type()}})).aggregate_histogram("_gt").getInfo()
-            if isinstance(hist, dict) and hist:
-                box["geom_type"] = _classify_geom_names(hist.keys())
+            spatial = fc.filter(ee.Filter.notNull([".geo"]))
+            hist = spatial.limit(50).map(lambda f: ee.Feature(None, {{"_gt": f.geometry().type()}})).aggregate_histogram("_gt").getInfo()
+            if isinstance(hist, dict):
+                if not hist:
+                    box["has_geometry"] = False
+                else:
+                    box["has_geometry"] = True
+                    box["geom_type"] = _classify_geom_names(hist.keys())
         except Exception:
             pass
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
     t.join(timeout_sec)
-    return box["geom_type"] or "mixed"
+    if t.is_alive() or box["has_geometry"] is None:
+        _SANDBOX_DATA["warnings"].append("Could not verify vector geometry in time; publishing with mixed styling.")
+        return "mixed", None
+    return (box["geom_type"] or "mixed"), box["has_geometry"]
 
 def _parse_hex_rgba(raw_hex, default_hex="#169cad", default_opacity=0.16):
     s = str(raw_hex or "").strip().lstrip("#")
@@ -998,6 +1016,12 @@ def emit_layer(title, ee_obj, vis_params=None, region=None, focus=True, legend=N
                 fc = ee.FeatureCollection([ee_obj])
             else:
                 fc = ee_obj
+            vector_geom_type, has_geometry = _safe_vector_geom_type(fc)
+            if has_geometry is False:
+                _SANDBOX_DATA["warnings"].append(
+                    f"emit_layer({{title!r}}) skipped: FeatureCollection has no geometries (use emit_table for attribute-only data)."
+                )
+                return
             style_keys = ("color", "fillColor", "width", "pointSize", "lineType", "styleProperty")
             style_args = {{k: vis[k] for k in style_keys if k in vis}}
             style_args.setdefault("color", "169cad")
@@ -1008,7 +1032,6 @@ def emit_layer(title, ee_obj, vis_params=None, region=None, focus=True, legend=N
                 vector_collection = ee.serializer.encode(fc)
             except Exception:
                 vector_collection = None
-            vector_geom_type = _safe_vector_geom_type(fc)
             stroke_hex, _ = _parse_hex_rgba(style_args.get("color"), "#169cad", 1.0)
             fill_hex, fill_opacity = _parse_hex_rgba(style_args.get("fillColor"), stroke_hex, 0.16)
             vector_style = {{
@@ -1144,6 +1167,8 @@ def run_ee_subprocess(
                 ee_init_seconds=float(payload.get("ee_init_seconds") or 0.0),
                 bounds_seconds=float(payload.get("bounds_seconds") or 0.0),
                 answer=payload.get("answer"),
+                answer_unit=payload.get("answer_unit"),
+                answer_label=payload.get("answer_label"),
             )
         except subprocess.TimeoutExpired:
             return SandboxRunResult(
@@ -1265,6 +1290,7 @@ def _publish_sandbox_layers(ctx: RunContext, layers: list[dict[str, Any]]) -> li
                 vector_geom_type=vector_geom_type,
                 vector_collection=vector_collection,
                 vector_style=vector_style,
+                bounds=bounds,
             )
             ctx.store.save_raster(ctx.run.id, artifact)
             route = f"/api/workbench/runs/{ctx.run.id}/rasters/{artifact_id}"
@@ -1348,6 +1374,8 @@ def _build_execution_evidence(
         "outputs": {
             "stdout": result.stdout[:2000],
             "answer": result.answer,
+            "answer_unit": result.answer_unit,
+            "answer_label": result.answer_label,
             "tables": tables_preview,
             "layers": layers_summary,
         },
@@ -1725,25 +1753,19 @@ def execute_code_sandbox(
                 tbl.get("sources") or ["Google Earth Engine (Python Sandbox)"],
             )
 
-        numeric_value = result.answer if isinstance(result.answer, (int, float)) else _extract_last_number(result.stdout)
-        if not result.tables and (numeric_value is not None or result.answer is not None or result.stdout):
-            display_val = numeric_value if numeric_value is not None else (result.answer if result.answer is not None else result.stdout)
-            ctx.table(
-                "沙箱计算结果",
-                ["目标", "结果"],
-                [[request.objective, display_val]],
-                ["Google Earth Engine (Python Sandbox)"],
-            )
-
+        primary = _primary_result(result, request.expected_output)
+        ctx.run.primary_result = primary
         if active_mode == "eval":
-            if numeric_value is not None:
-                last_line = result.stdout.splitlines()[-1].strip() if result.stdout else str(numeric_value)
-                return f"Answer: {last_line}"
-            if result.answer is not None:
-                return f"Answer: {result.answer}"
-            return result.stdout
+            if not result.tables and primary is not None:
+                ctx.table("沙箱计算结果", ["目标", "结果"], [[request.objective, primary.value]],
+                          ["Google Earth Engine (Python Sandbox)"])
+            return f"Answer: {primary.value}" if primary is not None else result.stdout
 
-        if result.stdout:
+        if primary is not None:
+            fallback_reply = f"{primary.label + '：' if primary.label else ''}{primary.value}"
+            if primary.unit:
+                fallback_reply += f" {primary.unit}"
+        elif result.stdout:
             fallback_reply = result.stdout
         elif result.answer is not None:
             fallback_reply = str(result.answer)

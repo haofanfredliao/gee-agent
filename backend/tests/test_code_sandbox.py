@@ -248,6 +248,7 @@ emit_layer("Slow Layer", ee.Image(), region=slow_geom)
 emit_layer("Wrong Type", ee.ImageCollection())
 emit_layer("Broken Style", bad_style_fc)
 emit_table("Summary", ["Country", "Area_km2"], [["Lesotho", 30355]])
+emit_answer(30355, unit="km²", label="Area")
 print("Lesotho area: 30355 km2")
 '''
             user_script = tmp_path / "user_script.py"
@@ -289,6 +290,9 @@ print("Lesotho area: 30355 km2")
             self.assertIn("Lesotho area: 30355 km2", proc.stdout)
 
             payload = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(payload["answer"], 30355)
+            self.assertEqual(payload["answer_unit"], "km²")
+            self.assertEqual(payload["answer_label"], "Area")
             self.assertEqual(len(payload["tables"]), 1)
             self.assertIn("bounds_seconds", payload)
             self.assertIn("import_ee_seconds", payload)
@@ -307,6 +311,17 @@ print("Lesotho area: 30355 km2")
             self.assertTrue(any("timed out" in w for w in payload["warnings"]))
             self.assertTrue(any("Wrong Type" in w for w in payload["warnings"]))
             self.assertTrue(any("Broken Style" in w for w in payload["warnings"]))
+
+    def test_primary_result_does_not_extract_diagnostic_numbers(self):
+        result = code_sandbox.SandboxRunResult(stdout="scenes: 12", stderr="", returncode=0, seconds=1)
+        self.assertIsNone(code_sandbox._primary_result(result, "number"))
+        result.stdout = "1.23e-3"
+        self.assertAlmostEqual(code_sandbox._primary_result(result, "number").value, 0.00123)
+        result.answer = 0
+        self.assertEqual(code_sandbox._primary_result(result, "number").value, 0)
+        for invalid in (float("nan"), float("inf"), True, {}):
+            result.answer = invalid
+            self.assertIsNone(code_sandbox._primary_result(result, "number"))
 
     def test_resolve_model_for_attempt_supports_tiered_escalation(self):
         with patch.dict("os.environ", {"WORKBENCH_SANDBOX_MODEL": "deepseek-flash", "WORKBENCH_SANDBOX_MODEL_TIERS": ""}, clear=False):
@@ -336,6 +351,7 @@ print("Lesotho area: 30355 km2")
             code_sandbox.SandboxRunResult(stdout="", stderr="ZeroDivisionError", returncode=1, seconds=0.4),
             code_sandbox.SandboxRunResult(
                 stdout="Lesotho road density: 0.42 km/km2",
+                answer=0.42, answer_unit="km/km²", answer_label="Density",
                 stderr="",
                 returncode=0,
                 seconds=2.3,
@@ -386,6 +402,9 @@ print("Lesotho area: 30355 km2")
         self.assertEqual(run.action, "run_gee_python")
         # Workbench mode uses synthesized collaborator reply + suggested_next_steps
         self.assertIn("0.42 km/km²", run.reply)
+        primary = self.store.get(run.id).primary_result
+        self.assertEqual((primary.value, primary.unit, primary.label, primary.source),
+                         (0.42, "km/km²", "Density", "emit_answer"))
         self.assertEqual(run.suggested_next_steps, ["按道路等级统计莱索托路网长度", "计算莱索托境内的平均高程"])
         self.assertEqual(synth_mock.call_count, 1)
         self.assertEqual(run.model_calls, 5)

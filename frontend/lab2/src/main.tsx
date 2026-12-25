@@ -956,7 +956,7 @@ export function Workspace({identity, accountMenu}: {identity?: WorkspaceIdentity
         onClick={mapInspect} onDraw={draw} onViewport={bounds => {viewport.current = bounds;}} onTileError={setMapNotice}
         onAnalysisNotice={setAnalysisNotice} onTileAuthError={identity?.onAuthError} onLayerProgress={reportLayer}
         onBasemapFallback={() => {setBasemapFallback(true); setMapNotice('所选底图暂不可用，已切换到 OSM 街道。');}} />
-      {assetOpen && <AssetPanel request={api} assets={assets} layers={layers} selectedLayer={activeLayer} selected={selected}
+      {assetOpen && <AssetPanel getViewport={() => viewport.current} request={api} assets={assets} layers={layers} selectedLayer={activeLayer} selected={selected}
         projectPages={projectPages.current} styleProfiles={styleProfiles.current}
         section={assetSection} onSection={setAssetSection} drawings={drawings} target={drawingTarget}
         selectedFeature={selectedFeature} onNewDrawing={() => {addDrawing(); setAssetSection('layers');}}

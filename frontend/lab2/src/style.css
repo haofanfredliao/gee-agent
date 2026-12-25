@@ -322,6 +322,14 @@ th { background: var(--neutral); position: sticky; top: 0; }
 .style-range, .style-rgb { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; }
 .comparison-meta dd { border-inline-start: 2px solid var(--warning); padding-inline-start: 5px; }
 .reply { white-space: pre-wrap; }
+.reply.reply-markdown { white-space: normal; line-height: 1.58; display: grid; gap: 6px; }
+.reply-markdown .md-p { margin: 0; }
+.reply-markdown .md-h { margin: 4px 0 0; font-size: 13.5px; font-weight: 650; }
+.reply-markdown .md-h-sm { font-size: 13px; }
+.reply-markdown .md-list { margin: 0; padding-left: 18px; display: grid; gap: 3px; }
+.reply-markdown code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; padding: 1px 4px; border-radius: 4px; background: rgba(15, 23, 42, 0.06); }
+.reply-markdown .md-pre { margin: 2px 0; padding: 8px 10px; border-radius: 6px; background: rgba(15, 23, 42, 0.06); overflow-x: auto; font-size: 12px; }
+.reply-markdown .md-pre code { padding: 0; background: transparent; }
 .knowledge-sources { display: grid; gap: 3px; overflow-wrap: anywhere; }
 .knowledge-sources a { font-size: 12px; }
 @media (max-width: 760px) {
@@ -1146,23 +1154,31 @@ th { background: var(--neutral); position: sticky; top: 0; }
   border-radius: 6px;
 }
 .layer-caret {
-  width: 20px;
-  min-width: 20px;
-  height: 22px;
-  min-height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  min-height: 24px;
   padding: 0;
   border: 0;
+  border-radius: 5px;
   background: transparent;
-  color: var(--muted);
-  font-size: 11px;
-  transition: transform 140ms ease;
+  color: var(--muted-text, #64748b);
+  transition: transform 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.layer-caret:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.06);
+  color: var(--ink, #0f172a);
 }
 .layer-caret.is-open {
   transform: rotate(90deg);
 }
+.layer-caret.is-empty,
 .layer-caret:disabled {
-  opacity: 0.2;
-  cursor: default;
+  visibility: hidden;
+  pointer-events: none;
 }
 .layer-title-ellipsis {
   min-width: 0;

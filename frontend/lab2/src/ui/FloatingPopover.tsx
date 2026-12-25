@@ -274,7 +274,11 @@ export function FloatingPopover({
                     {item.icon ? <span className="ui-popover-icon" aria-hidden="true">{item.icon}</span> : null}
                     <span className="ui-popover-label">{item.label}</span>
                     {item.shortcut ? <span className="ui-popover-shortcut">{item.shortcut}</span> : null}
-                    {hasSub ? <span className="ui-popover-submenu-arrow" aria-hidden="true">▸</span> : null}
+                    {hasSub ? (
+                      <svg className="ui-popover-submenu-arrow" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                        <path d="M5.5 3.75 10.25 8 5.5 12.25" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    ) : null}
                   </button>
                 );
               })}
